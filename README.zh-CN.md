@@ -28,6 +28,11 @@
 
 **⬇️ 下载：** [Releases](https://github.com/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/releases) —— Windows 单文件 exe，免安装、无需 Python。
 
+> 🆕 **v6.3.0 — 内置巡检方案库**：单机巡检页命令编辑区新增「内置方案」下拉，6 套场景模板一键载入——
+> **硬件健康**（光模块 DOM/电源/风扇/温度）、**链路与拓扑**（STP/LLDP/MAC/聚合口）、**路由协议**（OSPF/BGP/VRRP-HSRP）、
+> **安全基线**（SSH/ACL/SNMP/登录失败）、**服务与DHCP**、**Linux 深度巡检**（失败服务/inode/OOM/连接数）。
+> 在 exe 同目录放 `inspect_templates.json` 即可自定义（同名方案覆盖内置）。
+
 **v6.2.0** · [CHANGELOG](CHANGELOG.md) · [使用指南](docs/USER_GUIDE.zh-CN.md) · [开发与测试](#开发与测试--development--tests)
 
 ### 📖 文档
