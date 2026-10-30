@@ -21,7 +21,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import netinspect_secrets as vault
 
-__version__ = "6.2.0"
+__version__ = "6.3.0"
 
 BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 V5_DIR = os.path.join(BASE_DIR, "v5")

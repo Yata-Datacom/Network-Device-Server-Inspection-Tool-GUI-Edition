@@ -245,6 +245,235 @@ BACKUP_COMMANDS = {
 
 
 # ═══════════════════════════════════════════════════════════════
+# 内置巡检方案库 / Built-in Inspection Templates
+# 场景化命令模板：单机页「内置方案」下拉一键载入当前厂商的对应命令集。
+# 结构：{方案名: {"desc": 说明, "commands": {设备类型: {标题: 命令}}}}
+# 用户可在 exe 同目录放 inspect_templates.json 覆盖/追加（格式见 README）。
+# ═══════════════════════════════════════════════════════════════
+
+BUILTIN_INSPECT_TEMPLATES = {
+    "硬件健康": {
+        "desc": "光功率 / 电源 / 风扇 / 温度 / 硬件告警（光链路与机房巡检）",
+        "commands": {
+            "huawei": {
+                "光模块诊断":        "display transceiver diagnosis interface all",
+                "光模块信息":        "display transceiver interface all",
+                "设备板卡":          "display device",
+                "电源状态":          "display power",
+                "风扇状态":          "display fan",
+                "温度":              "display temperature all",
+                "活跃告警":          "display alarm active",
+                "电子标签摘要":      "display device manufacture-info",
+            },
+            "cisco": {
+                "环境状态":          "show environment all",
+                "温度":              "show environment temperature",
+                "风扇与电源":        "show environment power | include Fan|PS|Status",
+                "光模块 DOM":        "show interfaces transceiver detail",
+                "硬件清单":          "show inventory",
+                "硬件告警日志":      "show logging | include ENV|FAN|PS|TEMP",
+            },
+            "h3c": {
+                "光模块诊断":        "display transceiver diagnosis interface",
+                "设备板卡":          "display device",
+                "电源状态":          "display power",
+                "风扇状态":          "display fan",
+                "活跃告警":          "display alarm active",
+                "电子标签摘要":      "display device manuf-info",
+            },
+            "ruijie": {
+                "环境状态":          "show environment",
+                "硬件清单":          "show inventory",
+                "光模块":            "show interfaces transceiver",
+                "告警日志":          "show logging | include ENV|FAN|PS|TEMP",
+            },
+        },
+    },
+    "链路与拓扑": {
+        "desc": "STP / LLDP-CDP 邻居 / MAC·ARP / 链路聚合 / 接口状态（二层排查）",
+        "commands": {
+            "huawei": {
+                "STP 摘要":          "display stp brief",
+                "LLDP 邻居":         "display lldp neighbor brief",
+                "MAC 地址表":        "display mac-address",
+                "ARP 表":            "display arp",
+                "链路聚合":          "display eth-trunk",
+                "接口状态":          "display interface brief",
+                "端口 VLAN":         "display port vlan active",
+            },
+            "cisco": {
+                "STP 摘要":          "show spanning-tree summary",
+                "CDP 邻居":          "show cdp neighbors",
+                "LLDP 邻居":         "show lldp neighbors",
+                "以太通道":          "show etherchannel summary",
+                "接口状态":          "show interfaces status",
+                "接口错包":          "show interfaces | include errors|CRC|drops",
+                "MAC 地址表":        "show mac address-table",
+            },
+            "h3c": {
+                "STP 摘要":          "display stp brief",
+                "LLDP 邻居":         "display lldp neighbor-information brief",
+                "链路聚合":          "display link-aggregation summary",
+                "接口状态":          "display interface brief",
+                "MAC 地址表":        "display mac-address",
+                "ARP 表":            "display arp",
+            },
+            "ruijie": {
+                "STP 摘要":          "show spanning-tree summary",
+                "CDP 邻居":          "show cdp neighbors",
+                "以太通道":          "show etherchannel summary",
+                "接口状态":          "show interfaces status",
+                "MAC 地址表":        "show mac address-table",
+            },
+            "linux": {
+                "链路状态":          "ip -br link",
+                "地址":              "ip -br addr",
+                "路由表":            "ip route",
+                "ARP/邻居":          "ip neigh",
+            },
+        },
+    },
+    "路由协议": {
+        "desc": "路由表 / OSPF·BGP 邻居 / VRRP·HSRP 状态（三层排查）",
+        "commands": {
+            "huawei": {
+                "路由表":            "display ip routing-table",
+                "OSPF 邻居":         "display ospf peer brief",
+                "OSPF 路由":         "display ospf routing",
+                "BGP 对等体":        "display bgp peer",
+                "VRRP 状态":         "display vrrp brief",
+            },
+            "cisco": {
+                "路由表摘要":        "show ip route summary",
+                "OSPF 邻居":         "show ip ospf neighbor",
+                "BGP 摘要":          "show ip bgp summary",
+                "HSRP 状态":         "show standby brief",
+                "路由协议概览":      "show ip protocols",
+            },
+            "h3c": {
+                "路由表":            "display ip routing-table",
+                "OSPF 邻居":         "display ospf peer",
+                "BGP 对等体":        "display bgp peer ipv4 unicast",
+                "VRRP 状态":         "display vrrp",
+            },
+            "ruijie": {
+                "路由表":            "show ip route",
+                "OSPF 邻居":         "show ip ospf neighbor",
+                "HSRP 状态":         "show standby",
+            },
+        },
+    },
+    "安全基线": {
+        "desc": "SSH/用户/ACL/SNMP/HTTP 服务暴露面核查（等保自查）",
+        "commands": {
+            "huawei": {
+                "SSH 服务状态":      "display ssh server status",
+                "在线用户":          "display users",
+                "本地账号":          "display aaa local-user",
+                "ACL 配置":          "display acl all",
+                "SNMP 团体字":       "display snmp-agent community",
+                "HTTP 服务":         "display http server",
+            },
+            "cisco": {
+                "SSH 状态":          "show ip ssh",
+                "在线用户":          "show users",
+                "ACL 配置":          "show access-lists",
+                "SNMP 团体字":       "show snmp community",
+                "HTTP 服务":         "show ip http server status",
+                "登录失败":          "show login failures",
+            },
+            "h3c": {
+                "SSH 服务状态":      "display ssh server status",
+                "在线用户":          "display users",
+                "ACL 配置":          "display acl all",
+                "SNMP 团体字":       "display snmp-agent community",
+                "Telnet 服务":       "display telnet server",
+            },
+            "ruijie": {
+                "SSH 状态":          "show ip ssh",
+                "在线用户":          "show users",
+                "ACL 配置":          "show access-lists",
+                "SNMP 团体字":       "show snmp community",
+            },
+            "linux": {
+                "登录失败记录":      "lastb -n 20",
+                "最近登录":          "last -n 15",
+                "监听端口":          "ss -tunlp",
+                "账号状态":          "ls -l /etc/passwd /etc/shadow",
+                "错误日志":          "journalctl -p warning -n 40 --no-pager",
+            },
+        },
+    },
+    "服务与DHCP": {
+        "desc": "DHCP 地址池/租约/Snooping（地址分配排查）",
+        "commands": {
+            "huawei": {
+                "地址池":            "display ip pool",
+                "DHCP 服务统计":     "display dhcp server statistics",
+                "DHCP Snooping":     "display dhcp snooping configuration all",
+            },
+            "cisco": {
+                "DHCP 绑定":         "show ip dhcp binding",
+                "DHCP 池":           "show ip dhcp pool",
+                "DHCP Snooping":     "show ip dhcp snooping",
+            },
+            "h3c": {
+                "地址分配":          "display dhcp server ip-in-use",
+                "DHCP 服务统计":     "display dhcp server statistics",
+            },
+            "ruijie": {
+                "DHCP 绑定":         "show ip dhcp binding",
+                "DHCP Snooping":     "show ip dhcp snooping",
+            },
+        },
+    },
+    "Linux 深度巡检": {
+        "desc": "服务失败 / 磁盘 inode / 内核错误 / OOM / 连接数（Linux 服务器）",
+        "commands": {
+            "linux": {
+                "失败的服务":        "systemctl --failed --no-pager",
+                "运行中服务(前25)":  "systemctl list-units --type=service --state=running --no-pager | head -25",
+                "磁盘 inode":        "df -i",
+                "内核错误(OOM等)":   "dmesg -T | grep -iE 'oom|error|fail' | tail -30",
+                "连接数统计":        "ss -s",
+                "僵尸进程":          "ps -eo stat,pid,comm | awk '$1 ~ /Z/'",
+                "定时任务":          "crontab -l 2>/dev/null || echo (no crontab)",
+            },
+        },
+    },
+}
+
+# 用户自定义方案文件（exe/.py 同目录；存在则与内置合并，同名覆盖）
+INSPECT_TEMPLATES_FILE = os.path.join(SCRIPT_DIR, "inspect_templates.json")
+
+
+def load_inspect_templates() -> dict:
+    """载入内置巡检方案并与用户自定义合并 / Load built-in + user inspection templates.
+
+    功能：返回 {方案名: {"desc","commands"}}。用户文件 inspect_templates.json
+    （exe/.py 同目录）存在时覆盖同名内置方案（整个方案级覆盖，不是按厂商合并），
+    方便现场按网络环境微调命令而不动程序。
+
+    :return: 合并后的方案字典（内置 + 用户自定义）。
+    """
+    templates = {k: v for k, v in BUILTIN_INSPECT_TEMPLATES.items()}
+    try:
+        with open(INSPECT_TEMPLATES_FILE, "r", encoding="utf-8") as f:
+            user = json.load(f)
+        for name, tpl in (user.get("templates") or {}).items():
+            if isinstance(tpl, dict) and isinstance(tpl.get("commands"), dict):
+                templates[str(name)] = {
+                    "desc": str(tpl.get("desc", "")),
+                    "commands": {str(k): {str(t): str(c) for t, c in v.items()}
+                                 for k, v in tpl["commands"].items()
+                                 if isinstance(v, dict)},
+                }
+    except (OSError, ValueError, AttributeError):
+        pass  # 文件缺失/损坏 → 只用内置
+    return templates
+
+
+# ═══════════════════════════════════════════════════════════════
 # 简短巡检命令集 / Quick Inspection Command Set
 # 仅执行 cpu / mem / alarm / device / stack 核心命令
 # ═══════════════════════════════════════════════════════════════
@@ -4320,6 +4549,13 @@ class NetworkInspectGUI:
         ttk.Button(br, text="Save", command=self._save_preset).pack(side=tk.LEFT, padx=(0, 2))
         ttk.Button(br, text="Del", command=self._delete_preset).pack(side=tk.LEFT)
 
+        # 内置巡检方案（场景模板：硬件健康/链路与拓扑/路由协议/安全基线…）
+        ttk.Label(br, text="内置方案:", font=("", 8)).pack(side=tk.LEFT, padx=(12, 0))
+        self.builtin_tpl_combo = ttk.Combobox(br, state="readonly", width=13, font=("", 8))
+        self.builtin_tpl_combo.pack(side=tk.LEFT, padx=(3, 3))
+        ttk.Button(br, text="载入", command=self._load_builtin_template).pack(side=tk.LEFT)
+        self._refresh_builtin_tpl_combo()
+
         self.cmd_count_var = tk.StringVar(value="")
         ttk.Label(br, textvariable=self.cmd_count_var, foreground="gray").pack(side=tk.RIGHT)
 
@@ -4996,6 +5232,44 @@ class NetworkInspectGUI:
         :return: 无。
         """
         self.preset_combo["values"] = [p.get("name","") for p in self.presets]
+
+    def _refresh_builtin_tpl_combo(self) -> None:
+        """刷新内置巡检方案下拉框 / Refresh built-in template combobox.
+
+        功能：载入 内置 + 用户自定义（inspect_templates.json）方案名列表，
+        填充 single 页命令区的「内置方案」下拉框，默认选中第一项。
+
+        :return: 无。
+        """
+        self.builtin_templates = load_inspect_templates()
+        names = list(self.builtin_templates)
+        self.builtin_tpl_combo["values"] = names
+        if names and not self.builtin_tpl_combo.get():
+            self.builtin_tpl_combo.current(0)
+
+    def _load_builtin_template(self) -> None:
+        """把选中的内置方案载入命令文本框 / Load selected built-in template.
+
+        功能：按当前设备类型从方案里取对应命令集写入命令文本框；
+        当前厂商没有该方案的命令时状态栏提示（不覆盖现有内容）。
+        Quick 巡检模式下命令框锁定，此时先提示用户关闭 Quick。
+
+        :return: 无。
+        """
+        name = self.builtin_tpl_combo.get()
+        if not name:
+            return
+        if self.quick_toggle_single.get():
+            self._set_status("Quick Inspection 模式下命令框已锁定，请先关闭 Quick 再载入内置方案")
+            return
+        tpl = self.builtin_templates.get(name) or {}
+        devtype = DEVTYPE_MAP.get(self.single_devtype.get(), "linux")
+        cmds = (tpl.get("commands") or {}).get(devtype)
+        if not cmds:
+            self._set_status(f"方案「{name}」没有 {devtype} 的命令集（可选其他方案或厂商）")
+            return
+        self._write_commands_to_text(cmds)
+        self._set_status(f"已载入内置方案「{name}」· {len(cmds)} 条命令 · {devtype}")
 
     def _load_preset(self) -> None:
         """加载选中的预设方案到命令文本框和设备类型 / Load selected preset.

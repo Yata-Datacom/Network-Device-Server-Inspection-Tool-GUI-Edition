@@ -5,6 +5,28 @@
 
 > 3.x 及更早版本早于本 CHANGELOG 建立，详见 git 提交历史与 Releases 页。
 
+## [6.3.0] - 2026-10-31
+
+### Added
+
+- **内置巡检方案库**：单机巡检页命令区新增「内置方案」下拉（含载入按钮），6 套场景化
+  命令模板一键载入当前厂商，与既有用户 Presets（presets.json）互补：
+  - **硬件健康**：光模块诊断(DOM)/电源/风扇/温度/活跃告警（华为 CE&S、思科、H3C、锐捷）
+  - **链路与拓扑**：STP/LLDP-CDP 邻居/MAC·ARP/链路聚合/接口错包
+  - **路由协议**：路由表/OSPF·BGP 邻居/VRRP·HSRP 状态
+  - **安全基线**：SSH/在线用户/ACL/SNMP 团体字/HTTP 暴露面/登录失败（等保自查）
+  - **服务与DHCP**：地址池/租约/Snooping 统计
+  - **Linux 深度巡检**：失败服务/inode/内核 OOM/连接数/僵尸进程/定时任务
+- 支持用户自定义扩展：exe/.py 同目录放 `inspect_templates.json`（`{"templates":
+  {方案名: {"desc","commands": {厂商: {标题: 命令}}}}}`），同名方案整体覆盖内置，
+  损坏文件静默回退内置默认。
+- 测试：`tests/test_inspect_templates.py` 7 项（内置方案完整性、厂商命令风格校验、
+  用户覆盖/损坏回退）。
+
+### Fixed
+
+- 修复测试环境缺 PyYAML 时 rules.yaml 相关用例误报（补装依赖，非代码缺陷）。
+
 ## [6.2.0] - 2026-10-20
 
 ### Added

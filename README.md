@@ -28,6 +28,12 @@
 
 **⬇️ Download:** [Releases](https://github.com/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/releases) — single-file Windows exe, no install needed, no Python required.
 
+> 🆕 **v6.3.0 — built-in inspection templates**: on the Single-Host page the command editor now ships a
+> **"内置方案" (built-in templates) dropdown** with 6 scenario packs — hardware health (optical DOM / power / fans),
+> link & topology (STP / LLDP / MAC / port-channels), routing (OSPF / BGP / VRRP-HSRP), security baseline
+> (SSH / ACL / SNMP / login failures), DHCP services, and a Linux deep-inspection pack.
+> Add your own via an optional `inspect_templates.json` next to the exe (same-name entries override built-ins).
+
 **v6.2.0** · [CHANGELOG](CHANGELOG.md) · [User guide](docs/USER_GUIDE.md) · [Development & Tests](#开发与测试--development--tests)
 
 ### 📖 Documentation
