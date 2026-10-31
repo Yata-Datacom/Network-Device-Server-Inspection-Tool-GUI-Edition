@@ -25,7 +25,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='Network Inspection Studio 6.2',
+    name='Network Inspection Studio 6.3',
     icon='app_icon.ico',
     debug=False,
     bootloader_ignore_signals=False,
