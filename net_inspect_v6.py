@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tkinter as tk
 from pathlib import Path
@@ -159,13 +160,24 @@ class InspectionStudio(NetworkInspectGUI):
         except (OSError, ValueError):
             return []
         migrate = False
+        decrypt_failed = []
         for profile in profiles:
             token = str(profile.get("password", ""))
             if token and vault.protection_kind(token) == "raw":
                 migrate = True
-            profile["password"] = vault.unprotect(token)
+            value = vault.unprotect(token)
+            if value is None:
+                decrypt_failed.append(
+                    str(profile.get("name") or profile.get("host") or "?"))
+                value = ""
+            profile["password"] = value
         if migrate:
             self._write_profiles(profiles)
+        if decrypt_failed:
+            messagebox.showwarning(
+                "凭据解密失败",
+                "以下连接档案的密码无法解密（凭据损坏或跨设备迁移），"
+                "密码已置空，请重新输入：\n\n" + "\n".join(decrypt_failed))
         return profiles
 
     def _save_profiles(self) -> None:
@@ -177,13 +189,20 @@ class InspectionStudio(NetworkInspectGUI):
         payload = []
         for profile in profiles:
             item = dict(profile)
-            item["password"] = vault.protect(str(item.get("password", "")))
+            identity = str(item.get("name") or item.get("host") or "").strip()
+            item["password"] = vault.protect(
+                str(item.get("password", "")), identity=identity)
             payload.append(item)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump({"profiles": payload}, fh, indent=2, ensure_ascii=False)
             fh.write("\n")
         os.replace(tmp, path)
+        if sys.platform != "win32":
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
 
     # ── top-level shell ────────────────────────────────────────────────
     def _setup_ui(self) -> None:
@@ -569,10 +588,26 @@ class InspectionStudio(NetworkInspectGUI):
                      font=("Microsoft YaHei UI", 9), anchor="w").pack(
                 fill=tk.X, pady=3)
 
+    def _open_path(self, path: str) -> None:
+        """Open a file/dir with the platform default application."""
+        if sys.platform == "win32":
+            os.startfile(path)
+            return
+        candidates = (["open", path],) if sys.platform == "darwin" else (
+            ["xdg-open", path], ["gio", "open", path])
+        for cmd in candidates:
+            try:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+                return
+            except OSError:
+                continue
+        raise OSError(f"未找到可用的打开工具（xdg-open / gio）：{path}")
+
     def _open_dir(self, path: str) -> None:
         try:
             os.makedirs(path, exist_ok=True)
-            os.startfile(path)
+            self._open_path(path)
         except OSError as exc:
             messagebox.showerror("打开失败", str(exc))
 
@@ -586,7 +621,7 @@ class InspectionStudio(NetworkInspectGUI):
         target = Path(base.REPORT_DIR) / name
         if target.is_file():
             try:
-                os.startfile(str(target))
+                self._open_path(str(target))
             except OSError as exc:
                 messagebox.showerror("打开失败", str(exc))
 

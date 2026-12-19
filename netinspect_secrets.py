@@ -1,8 +1,10 @@
 """Credential protection for Network Inspection Studio.
 
 Profile passwords are encrypted with Windows DPAPI (current user) and stored as
-``dpapi:1:<base64>``. On platforms without DPAPI we fall back to ``plain:1:<base64>``
-so the JSON stays valid, but the UI clearly treats it as a downgrade.
+``dpapi:1:<base64>``. On Linux/other platforms we try the system keyring
+(``keyring`` package) and store ``keyring:1:<identity>``; when no keyring
+backend is available we fall back to ``plain:1:<base64>`` so the JSON stays
+valid, but the UI clearly treats it as a downgrade.
 """
 
 from __future__ import annotations
@@ -13,6 +15,8 @@ import sys
 
 DPAPI_PREFIX = "dpapi:1:"
 PLAIN_PREFIX = "plain:1:"
+KEYRING_PREFIX = "keyring:1:"
+KEYRING_SERVICE = "NetworkInspectionStudio"
 
 
 class _DataBlob(ctypes.Structure):
@@ -28,6 +32,36 @@ def _make_blob(data: bytes):
 
 def _dpapi_available() -> bool:
     return sys.platform == "win32"
+
+
+def _keyring_module():
+    try:
+        import keyring
+        return keyring
+    except Exception:
+        return None
+
+
+def _protect_keyring(text: str, identity: str) -> str | None:
+    kr = _keyring_module()
+    if kr is None or not identity:
+        return None
+    try:
+        kr.set_password(KEYRING_SERVICE, identity, text)
+        return KEYRING_PREFIX + identity
+    except Exception:
+        return None
+
+
+def _unprotect_keyring(token: str) -> str | None:
+    kr = _keyring_module()
+    if kr is None:
+        return None
+    try:
+        value = kr.get_password(KEYRING_SERVICE, token[len(KEYRING_PREFIX):])
+        return value if value is not None else None
+    except Exception:
+        return None
 
 
 def _protect_dpapi(text: str) -> str | None:
@@ -90,19 +124,34 @@ def _unprotect_dpapi(token: str) -> str | None:
         return None
 
 
-def protect(text: str) -> str:
+def protect(text: str, identity: str = "") -> str:
     text = "" if text is None else str(text)
-    token = _protect_dpapi(text)
+    if _dpapi_available():
+        token = _protect_dpapi(text)
+        if token is None:
+            # 宁可失败也不把 Windows 用户的密码静默降级成明文
+            raise RuntimeError(
+                "DPAPI 加密失败，已拒绝保存（不会降级为明文）。"
+                "请确认当前 Windows 用户配置文件完好后重试。")
+        return token
+    token = _protect_keyring(text, str(identity or "").strip())
     if token:
         return token
     return PLAIN_PREFIX + base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
-def unprotect(token: str) -> str:
+def unprotect(token: str) -> str | None:
+    """解密凭据令牌。
+
+    返回明文；空令牌 / raw 令牌原样返回。
+    dpapi / keyring 令牌解密失败时返回 None —— 调用方应提示用户重新输入，
+    而不是把「凭据损坏」误当成「空密码」。
+    """
     token = token or ""
     if token.startswith(DPAPI_PREFIX):
-        value = _unprotect_dpapi(token)
-        return value if value is not None else ""
+        return _unprotect_dpapi(token)
+    if token.startswith(KEYRING_PREFIX):
+        return _unprotect_keyring(token)
     if token.startswith(PLAIN_PREFIX):
         try:
             return base64.b64decode(token[len(PLAIN_PREFIX):]).decode("utf-8")
@@ -114,10 +163,16 @@ def unprotect(token: str) -> str:
 def protection_kind(token: str) -> str:
     if token.startswith(DPAPI_PREFIX):
         return "dpapi"
+    if token.startswith(KEYRING_PREFIX):
+        return "keyring"
     if token.startswith(PLAIN_PREFIX):
         return "plain"
     return "raw"
 
 
 def protection_label() -> str:
-    return "Windows DPAPI（当前用户）" if _dpapi_available() else "明文（当前平台无 DPAPI）"
+    if _dpapi_available():
+        return "Windows DPAPI（当前用户）"
+    if _keyring_module() is not None:
+        return "系统密钥环（keyring；无可用后端时回退明文）"
+    return "明文（当前平台无 DPAPI / 密钥环）"

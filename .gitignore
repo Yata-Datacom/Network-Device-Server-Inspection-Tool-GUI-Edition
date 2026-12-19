@@ -47,3 +47,7 @@ presets.json
 *.nadt
 !NetworkInspectionV6.spec
 baselines/
+
+# 本地构建/工具产物
+*.egg-info/
+uv.lock
