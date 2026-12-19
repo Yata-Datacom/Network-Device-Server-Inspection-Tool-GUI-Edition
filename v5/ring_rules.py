@@ -423,7 +423,8 @@ def rule_d4_broadcast_storm(s1: Dict[str, Any], s2: Dict[str, Any],
     if not hits:
         return out
     dev = s1.get("device", "?")
-    tol = _f(_th(rules, "broadcast_group_tolerance_pct", DEFAULTS["broadcast_group_tolerance_pct"]), 20.0) or 20.0
+    tol = _th(rules, "broadcast_group_tolerance_pct", DEFAULTS["broadcast_group_tolerance_pct"])
+    tol = 20.0 if tol is None else _f(tol, 20.0)  # 用户显式配 0 时不得被 or 吞掉
     hits.sort(key=lambda x: -x[1])
     groups: List[List[tuple]] = []
     for name, pps in hits:
@@ -855,7 +856,7 @@ def rule_d12_power(s1: Dict[str, Any], s2: Dict[str, Any],
             ))
     n1 = len([p for p in (s1.get("power") or []) if str(p.get("status") or "").lower() == "normal"])
     n2 = len([p for p in p2 if str(p.get("status") or "").lower() == "normal"])
-    if n1 and n2 and n2 < n1:
+    if n1 and n2 < n1:  # n2=0 是冗余彻底丢失，必须报（不能因 falsy 跳过）
         out.append(_alert(
             "D12", "POWER", "high", "high", dev,
             evidence=f"正常供电电源数由 {n1} 变为 {n2}（冗余丢失）",

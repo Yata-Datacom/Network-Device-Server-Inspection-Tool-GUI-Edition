@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "network-inspection-tool"
-version = "6.3.0"
+version = "6.4.0"
 description = "SSH-based network inspection studio (Huawei/H3C/Ruijie/Cisco/Linux) with loop & hardware-health alerting"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -47,9 +47,15 @@ addopts = "-q -p no:cacheprovider"   # 不在仓库里留 .pytest_cache
 
 [tool.ruff]
 line-length = 120
-extend-exclude = ["巡检工具迭代"]   # 本地历史副本，不是仓库内容
+extend-exclude = ["巡检工具迭代", "backups", "dist", "build", ".venv-build",
+                  "network_inspection_tool.egg-info"]   # 本地历史副本/构建产物
 target-version = "py311"
 
 [tool.ruff.lint]
-# 基线门禁：只拦「真错误」（语法错 / 未定义名 / 未使用变量），先能过，之后可按需收紧
-select = ["E9", "F"]
+# 门禁：真错误 + bugbear 常见坑（B）
+select = ["E9", "F", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+# 两个遗留单文件引擎暂放 B 类告警（15 处历史债务），新代码不豁免
+"net_inspect_gui.py" = ["B007", "B010", "B904", "B905"]
+"v5/net_inspect_gui_v5.py" = ["B007", "B010", "B904", "B905"]

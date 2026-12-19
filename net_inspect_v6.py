@@ -22,7 +22,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import netinspect_secrets as vault
 
-__version__ = "6.3.0"
+__version__ = "6.4.0"
 
 BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 V5_DIR = os.path.join(BASE_DIR, "v5")
@@ -80,10 +80,10 @@ class NavItem(tk.Frame):
         box = tk.Frame(self, bg=NAVY)
         box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(12, 8), pady=6)
         self.title = tk.Label(box, text=title, bg=NAVY, fg="#e2e8f0",
-                              font=("Microsoft YaHei UI", 10, "bold"), anchor="w")
+                              font=(base._UI_FONT, 10, "bold"), anchor="w")
         self.title.pack(fill=tk.X)
         self.sub = tk.Label(box, text=sub, bg=NAVY, fg="#64748b",
-                            font=("Microsoft YaHei UI", 8), anchor="w")
+                            font=(base._UI_FONT, 8), anchor="w")
         self.sub.pack(fill=tk.X)
         for widget in (self, box, self.title, self.sub):
             widget.bind("<Button-1>", lambda _e: self.command())
@@ -251,35 +251,35 @@ class InspectionStudio(NetworkInspectGUI):
         titles = tk.Frame(brand, bg=NAVY)
         titles.pack(side=tk.LEFT)
         tk.Label(titles, text="NET INSPECT", bg=NAVY, fg="white",
-                 font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w")
+                 font=(base._UI_FONT, 15, "bold")).pack(anchor="w")
         tk.Label(titles, text="网络巡检工作台  ·  Network Inspection Studio",
-                 bg=NAVY, fg="#94a3b8", font=("Microsoft YaHei UI", 8)).pack(anchor="w")
+                 bg=NAVY, fg="#94a3b8", font=(base._UI_FONT, 8)).pack(anchor="w")
 
         chips = tk.Frame(header, bg=NAVY)
         chips.pack(side=tk.RIGHT, padx=(0, 18))
         self.chip_profiles = tk.Label(chips, text="档案 0", bg=NAVY2, fg="#e2e8f0",
-                                      font=("Microsoft YaHei UI", 8, "bold"),
+                                      font=(base._UI_FONT, 8, "bold"),
                                       padx=10, pady=4)
         self.chip_profiles.pack(side=tk.RIGHT, padx=(6, 0))
         self.chip_reports = tk.Label(chips, text="报告 0", bg=NAVY2, fg="#e2e8f0",
-                                     font=("Microsoft YaHei UI", 8, "bold"),
+                                     font=(base._UI_FONT, 8, "bold"),
                                      padx=10, pady=4)
         self.chip_reports.pack(side=tk.RIGHT, padx=(6, 0))
         tk.Label(chips, text=f"v{__version__}", bg="#172554", fg="#93c5fd",
-                 font=("Microsoft YaHei UI", 8, "bold"), padx=10, pady=4).pack(side=tk.RIGHT)
+                 font=(base._UI_FONT, 8, "bold"), padx=10, pady=4).pack(side=tk.RIGHT)
 
     def _build_rail(self, parent) -> None:
         rail = tk.Frame(parent, bg=NAVY, width=196)
         rail.pack(side=tk.LEFT, fill=tk.Y)
         rail.pack_propagate(False)
         tk.Label(rail, text="工作区 / WORKSPACES", bg=NAVY, fg="#475569",
-                 font=("Microsoft YaHei UI", 7), anchor="w").pack(
+                 font=(base._UI_FONT, 7), anchor="w").pack(
             fill="x", padx=16, pady=(12, 4))
         last_section = None
         for key, title, sub, section in NAV_ITEMS:
             if section and section != last_section:
                 tk.Label(rail, text=section, bg=NAVY, fg="#475569",
-                         font=("Microsoft YaHei UI", 7), anchor="w").pack(
+                         font=(base._UI_FONT, 7), anchor="w").pack(
                     fill="x", padx=16, pady=(7, 1))
                 last_section = section
             item = NavItem(rail, title, sub, lambda k=key: self._show_page(k))
@@ -287,7 +287,7 @@ class InspectionStudio(NetworkInspectGUI):
             self.nav[key] = item
         tk.Frame(rail, bg=NAVY).pack(fill=tk.BOTH, expand=True)
         tk.Label(rail, text="V6 shell · V5 engine", bg=NAVY, fg="#475569",
-                 font=("Microsoft YaHei UI", 7)).pack(pady=10)
+                 font=(base._UI_FONT, 7)).pack(pady=10)
 
     def _build_statusbar(self) -> None:
         bar = tk.Frame(self.root, bg=PANEL, highlightthickness=1,
@@ -296,12 +296,12 @@ class InspectionStudio(NetworkInspectGUI):
         bar.pack_propagate(False)
         self.status_var = tk.StringVar(value="就绪 · 选择工作区开始")
         tk.Label(bar, text="●", bg=PANEL, fg=GREEN,
-                 font=("Microsoft YaHei UI", 8), padx=12).pack(side=tk.LEFT)
+                 font=(base._UI_FONT, 8), padx=12).pack(side=tk.LEFT)
         tk.Label(bar, textvariable=self.status_var, bg=PANEL, fg=FG,
-                 font=("Microsoft YaHei UI", 9), anchor="w").pack(
+                 font=(base._UI_FONT, 9), anchor="w").pack(
             side=tk.LEFT, fill=tk.X, expand=True)
         tk.Label(bar, text="Ctrl+1…9 / 0 切换  ·  Esc 停止  ·  Ctrl+Enter 启动当前页",
-                 bg=PANEL, fg=MUTED, font=("Microsoft YaHei UI", 8),
+                 bg=PANEL, fg=MUTED, font=(base._UI_FONT, 8),
                  padx=12).pack(side=tk.RIGHT)
 
     # ── pages ─────────────────────────────────────────────────────────
@@ -315,12 +315,12 @@ class InspectionStudio(NetworkInspectGUI):
         box = tk.Frame(head, bg=BG)
         box.pack(side=tk.LEFT)
         tk.Label(box, text=title, bg=BG, fg=FG,
-                 font=("Microsoft YaHei UI", 17, "bold"), anchor="w").pack(anchor="w")
+                 font=(base._UI_FONT, 17, "bold"), anchor="w").pack(anchor="w")
         tk.Label(box, text=subtitle, bg=BG, fg=MUTED,
-                 font=("Microsoft YaHei UI", 9), anchor="w").pack(anchor="w")
+                 font=(base._UI_FONT, 9), anchor="w").pack(anchor="w")
         if hint:
             tk.Label(head, text=hint, bg=BG, fg=MUTED,
-                     font=("Microsoft YaHei UI", 8)).pack(side=tk.RIGHT, padx=4)
+                     font=(base._UI_FONT, 8)).pack(side=tk.RIGHT, padx=4)
         ttk.Separator(page, orient=tk.HORIZONTAL).pack(fill=tk.X, padx=12, pady=(8, 0))
         body = ttk.Frame(page)
         body.pack(fill=tk.BOTH, expand=True)
@@ -529,9 +529,9 @@ class InspectionStudio(NetworkInspectGUI):
         inner = tk.Frame(hero, bg=PANEL)
         inner.pack(fill=tk.X, padx=18, pady=14)
         tk.Label(inner, text="今天要巡检什么？", bg=PANEL, fg=FG,
-                 font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w")
+                 font=(base._UI_FONT, 14, "bold")).pack(anchor="w")
         tk.Label(inner, text="从连接档案开始，或直接跑一台设备；结果会进入报告目录。",
-                 bg=PANEL, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(
+                 bg=PANEL, fg=MUTED, font=(base._UI_FONT, 9)).pack(
             anchor="w", pady=(2, 10))
         actions = tk.Frame(inner, bg=PANEL)
         actions.pack(anchor="w")
@@ -555,9 +555,9 @@ class InspectionStudio(NetworkInspectGUI):
                             highlightbackground=LINE)
             card.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
             tk.Label(card, text=title, bg=PANEL, fg=MUTED,
-                     font=("Microsoft YaHei UI", 8)).pack(anchor="w", padx=14, pady=(10, 0))
+                     font=(base._UI_FONT, 8)).pack(anchor="w", padx=14, pady=(10, 0))
             value = tk.Label(card, text="0", bg=PANEL, fg=FG,
-                             font=("Microsoft YaHei UI", 20, "bold"))
+                             font=(base._UI_FONT, 20, "bold"))
             value.pack(anchor="w", padx=14, pady=(0, 10))
             self.stat_labels[key] = value
 
@@ -580,12 +580,12 @@ class InspectionStudio(NetworkInspectGUI):
 
         flow = tk.LabelFrame(lower, text="推荐流程 / Workflow", padx=12, pady=12)
         flow.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        for n, text in enumerate(("1. 连接档案 / 设备清单",
-                                  "2. 批量巡检或单机巡检",
-                                  "3. 异常跳转 + 报告导出",
-                                  "4. 环路告警 / 配置备份"), 1):
+        for text in ("1. 连接档案 / 设备清单",
+                     "2. 批量巡检或单机巡检",
+                     "3. 异常跳转 + 报告导出",
+                     "4. 环路告警 / 配置备份"):
             tk.Label(flow, text=text, bg=BG, fg=FG,
-                     font=("Microsoft YaHei UI", 9), anchor="w").pack(
+                     font=(base._UI_FONT, 9), anchor="w").pack(
                 fill=tk.X, pady=3)
 
     def _open_path(self, path: str) -> None:

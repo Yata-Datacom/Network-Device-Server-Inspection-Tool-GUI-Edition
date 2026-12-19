@@ -5,6 +5,35 @@
 
 > 3.x 及更早版本早于本 CHANGELOG 建立，详见 git 提交历史与 Releases 页。
 
+## [6.4.0] - 2026-12-20
+
+### Added
+
+- **Linux（信创环境）支持**：
+  - 凭据保管新增系统密钥环后端（`keyring`）：Linux 上密码存入系统密钥环，
+    profiles.json 只保存 `keyring:1:<名称>` 令牌；密钥环不可用时回退明文并明示。
+  - 打开报告/目录改用 `xdg-open`/`gio`（替代 Windows 专用 `os.startfile`）。
+  - UI 字体自动探测：无微软雅黑时回退 Noto Sans CJK / 文泉驿等系统可用中文字体。
+  - profiles.json 在非 Windows 平台自动收紧为 0600 权限。
+  - CI 新增 ubuntu + xvfb 测试 job，Linux 路径纳入回归保护。
+- 测试：`tests/test_linux_support.py`、`tests/test_ring_rules_regressions.py`。
+
+### Fixed
+
+- **D12 电源规则**：正常电源数归零（双电源全挂/状态字段丢失）时不再静默，
+  判据 B 兜底报告冗余丢失告警。
+- **D4 广播风暴分组**：用户显式配置 `broadcast_group_tolerance_pct: 0` 时不再被
+  静默改回默认 20。
+- **凭据安全**：Windows 上 DPAPI 加密失败改为显式报错，拒绝静默降级为明文；
+  dpapi/keyring 令牌解密失败返回可识别信号，UI 弹窗提示用户重新输入
+  （不再把「凭据损坏」当成空密码静默使用）。
+- 两处单文件引擎 docstring 非法转义序列（SyntaxWarning）修复。
+
+### Changed
+
+- ruff 门禁从 E9/F 收紧到 E9/F/B（bugbear）；两个遗留单文件引擎暂列豁免清单。
+- 新增 `.gitattributes` 固化 LF 换行，避免 CRLF/LF 翻转产生整文件 diff。
+
 ## [6.3.0] - 2026-10-31
 
 ### Added

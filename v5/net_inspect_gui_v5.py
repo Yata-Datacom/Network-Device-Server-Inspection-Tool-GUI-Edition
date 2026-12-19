@@ -1230,7 +1230,27 @@ def generate_excel_report(results: list, filepath: str) -> str:
     return filepath
 
 
+# UI 字体：Windows 用雅黑；Linux/信创环境回退到系统里可用的中文字体
+_UI_FONT = "Microsoft YaHei UI"
+
+
+def detect_ui_font(root: tk.Tk) -> None:
+    """探测系统第一个可用的中文 UI 字体，写入模块级 _UI_FONT。"""
+    global _UI_FONT
+    try:
+        from tkinter import font as tkfont
+        families = set(tkfont.families(root))
+        for cand in ("Microsoft YaHei UI", "Noto Sans CJK SC", "Source Han Sans SC",
+                     "WenQuanYi Micro Hei", "AR PL UMing CN", "Droid Sans Fallback"):
+            if cand in families:
+                _UI_FONT = cand
+                return
+    except Exception:
+        pass
+
+
 def setup_app_style(root: tk.Tk) -> None:
+    detect_ui_font(root)
     """
     为整个应用套用「现代清爽蓝」ttk 主题（零第三方依赖，基于 tkinter 内置 clam）。
 
@@ -1261,9 +1281,9 @@ def setup_app_style(root: tk.Tk) -> None:
     HEADER = "#eef2f9"    # 表头背景 / table header bg
     ROW_SEL= "#dbeafe"    # 选中行 / selected row
     DANGER = "#dc2626"    # 危险红 / danger red
-    FONT   = ("Microsoft YaHei UI", 9)
-    FONT_B = ("Microsoft YaHei UI", 9, "bold")
-    FONT_H = ("Microsoft YaHei UI", 10, "bold")
+    FONT   = (_UI_FONT, 9)
+    FONT_B = (_UI_FONT, 9, "bold")
+    FONT_H = (_UI_FONT, 10, "bold")
 
     style = ttk.Style(root)
     try:
@@ -3685,7 +3705,7 @@ class TrafficTestPanel(ttk.Frame):
 
         self.rate_warn_var = tk.StringVar(value="")
         ttk.Label(param_frame, textvariable=self.rate_warn_var,
-                  foreground="#dc2626", font=("Microsoft YaHei UI", 8, "bold")).grid(
+                  foreground="#dc2626", font=(_UI_FONT, 8, "bold")).grid(
             row=3, column=0, columnspan=4, sticky=tk.W, pady=(4, 0), padx=5)
 
         # --- Control Buttons ---
