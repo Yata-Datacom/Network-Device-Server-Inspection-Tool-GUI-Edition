@@ -46,6 +46,15 @@ def test_d4_zero_tolerance_not_grouped():
     assert len(strict) == 2
 
 
+def test_merged_tc_partial_user_dict_keeps_defaults():
+    # 用户只配 core 档时，其余档位应保留内置默认，而不是回退硬编码 5
+    merged = ring_rules._merged_tc({"tc_per_minute": {"core": 99}})
+    assert merged["core"] == 99
+    defaults = ring_rules.DEFAULTS["tc_per_minute"]
+    assert merged["aggregation"] == defaults["aggregation"]
+    assert merged["access"] == defaults["access"]
+
+
 def test_d4_default_tolerance_groups_similar_rates():
     s1 = _storm_snap(0, 0, 0)
     s2 = _storm_snap(500, 580, 1)

@@ -105,6 +105,9 @@ V5_RULES = [r["id"] for r in RULE_CATALOG]
 # ══════════════════════════════════════════════════════════════════
 # 小工具
 # ══════════════════════════════════════════════════════════════════
+_MAX_PATTERN_LEN = 512   # 日志关键字正则长度上限（ReDoS 风险 + 误粘贴防护）
+
+
 def _th(rules: Optional[Dict[str, Any]], key: str, default: Any) -> Any:
     """
     从 rules 字典取阈值，缺失/类型不符时回退默认值 / fetch a threshold with fallback.
@@ -134,6 +137,19 @@ def _f(v: Any, default: float = 0.0) -> float:
         return float(v)
     except (TypeError, ValueError):
         return default
+
+
+def _merged_tc(rules: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """TC 分档阈值：用户字典合并进内置默认档。
+
+    用户只配部分档位（如 {"core": 30}）时，其余档位用内置默认（15/30/5），
+    而不是回退到硬编码 5。
+    """
+    merged = dict(DEFAULTS["tc_per_minute"])
+    user = _th(rules, "tc_per_minute", None)
+    if isinstance(user, dict):
+        merged.update(user)
+    return merged
 
 
 def _alert(rule_id: str, signal: str, severity: str, confidence: str, device: str,
@@ -169,6 +185,9 @@ def _match_any(text: str, patterns: Sequence[str]) -> Optional[str]:
     if not text or not patterns:
         return None
     for pat in patterns:
+        if not pat or len(pat) > _MAX_PATTERN_LEN:
+            # 超长模式多为误粘贴，且回溯开销不可控（ReDoS 风险），跳过
+            continue
         try:
             if re.search(pat, text, re.IGNORECASE):
                 return pat
@@ -285,8 +304,14 @@ def rule_d1_mac_flap(s1: Dict[str, Any], s2: Dict[str, Any],
           终端正常换口的误报。
     """
     out: List[Dict[str, Any]] = []
-    m1 = {(m.get("mac"), m.get("vlan")): m.get("port") for m in (s1.get("macs") or [])}
-    m2 = {(m.get("mac"), m.get("vlan")): m.get("port") for m in (s2.get("macs") or [])}
+    # 同轮同 MAC+VLAN 出现在多端口时取首次出现（setdefault），避免比较基准随采样顺序漂移；
+    # 多端口同 MAC 的冲突场景由 D13 负责
+    m1: Dict[tuple, Any] = {}
+    for m in (s1.get("macs") or []):
+        m1.setdefault((m.get("mac"), m.get("vlan")), m.get("port"))
+    m2: Dict[tuple, Any] = {}
+    for m in (s2.get("macs") or []):
+        m2.setdefault((m.get("mac"), m.get("vlan")), m.get("port"))
     moves = []
     for key, p2 in m2.items():
         p1 = m1.get(key)
@@ -299,10 +324,9 @@ def rule_d1_mac_flap(s1: Dict[str, Any], s2: Dict[str, Any],
     high_n = int(th.get("high", 2)) if isinstance(th, dict) else 2
     dev = s1.get("device", "?")
     for mac, vlan, p1, p2 in moves:
-        sev = "high" if len(moves) >= max(high_n, warn_n) else ("medium" if len(moves) >= warn_n else "low")
-        # 单条 MAC 漂移：默认 medium（可疑）；整体漂移数达到 high 阈值则升级
-        if sev == "low":
-            sev = "medium"
+        # 单次漂移即 medium（可疑）；漂移总数达到 high 阈值升级。
+        # 不设 low：低于 warn 阈值时 moves 非空才走到这里，语义上就是可疑
+        sev = "high" if len(moves) >= max(high_n, warn_n) else "medium"
         out.append(_alert(
             "D1", "MAC_FLAPPING", sev, "high", dev,
             evidence=f"MAC {mac} (VLAN {vlan}) 端口由 {p1} 变为 {p2}",
@@ -336,7 +360,7 @@ def rule_d2_stp_tc(s1: Dict[str, Any], s2: Dict[str, Any],
     delta = t2 - t1
     rate = _rate(delta, dt) if dt else 0.0
     cls = _class_of(s1)
-    th = _th(rules, "tc_per_minute", DEFAULTS["tc_per_minute"])
+    th = _merged_tc(rules)
     limit = _f((th or {}).get(cls), 5)
     if rate > limit:
         sev = "high" if rate > limit * 3 else "medium"
@@ -578,6 +602,8 @@ def rule_d7_log_keywords(sample: Dict[str, Any],
             if vk in (vendor, ".*", "*", "all") and isinstance(vv, list):
                 pats.extend(vv)
         sev = spec.get("severity", "medium")
+        if sev not in ("high", "medium", "low"):
+            sev = "medium"  # 用户写错 severity 时回退，避免排序/过滤把它丢掉
         for line in logs:
             hit = _match_any(str(line), pats)
             if hit:
@@ -697,7 +723,7 @@ def rule_d9_tc_same_window(pairs: Sequence[Sequence[Dict[str, Any]]],
     :return: 命中时一条汇总告警（≥2 台设备在同一轮次 TC 增量超阈值）。
     """
     out: List[Dict[str, Any]] = []
-    th = _th(rules, "tc_per_minute", DEFAULTS["tc_per_minute"])
+    th = _merged_tc(rules)
     hits = []
     for pair in pairs:
         if len(pair) < 2:
