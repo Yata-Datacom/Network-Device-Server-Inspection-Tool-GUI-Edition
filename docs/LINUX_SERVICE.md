@@ -67,11 +67,12 @@
 | **P1（已落地·第一项）** | **token 鉴权**：全部 `/api/*`（含 SSE）强制校验；`NETINSPECT_TOKEN` > `--token` > 自动生成；`--host 0.0.0.0` 无 token 拒绝启动；CLI/Web 控制台配套 | ✅ |
 | **P1（已落地·第二项）** | **报告导出 API**：`POST /api/reports/export`（巡检 html/csv/xlsx、连通性 csv，经 `engine.py` 适配层复用引擎 `generate_*_report`，零业务逻辑复制）+ `GET /api/reports/{name}` 白名单校验/附件下载；CLI `export`、占位 Web 控制台导出按钮与下载链接 | ✅ |
 | **P1（已落地·第三项）** | **流量测试（发送/接收）**：新增任务类型 `traffic_send` / `traffic_recv`（不新增 HTTP 路由，复用 `POST /api/tasks`，token 鉴权与 SSE 进度自动覆盖），经 `engine.base` 复用 v5 `TrafficGenerator`/`Stats`/`TCPServer`，零复制发包/收包实现。**发送侧统计口径：只统计发包**（v5 发生器只发不收），`recv_packets`/`loss_packets` 恒为 `null`（不编数字），收包/丢包看接收侧任务或对端；`rate=0` 不限速时结果带 `unlimited_rate: true`（契约 §8.5 要求警示）。接收侧 `connections` 固定 0（TCPServer 未暴露累计连接数，note 如实说明）。端口被占用、raw socket 无权限（Linux 上 icmp/tcp-syn 需 root 或 `CAP_NET_RAW`）→ 任务 `failed` + 中文提示，daemon 不崩；参数校验统一 `ValueError` → `failed`。CLI `traffic-send`/`traffic-recv`、占位 Web 控制台「流量测试」卡片（rate=0 警示、继续用 cookie 会话） | ✅ |
-| P1（其余规划） | 安全核查、主动探测、环路在线两轮采样、known_hosts 管理 | 📋 |
+| **P1（已落地·第四项）** | **安全核查**：新增任务类型 `security_check`（不新增 HTTP 路由，复用 `POST /api/tasks`，kind=`security_check`；token 鉴权、SSE 进度流与取消端点自动覆盖）。DeviceEntry[] → 逐台逐项**只读**核查（DHCP snooping / DAI / DNS / 端口隔离 / 端口安全）+ 修复建议：下发命令只来自 v5 `SECURITY_CHECKS`（全部 display/show 查询，**只读不推配置**），判定经 `engine.py` 懒加载透传 v5 `judge_security_item`——判定逻辑/命令表零复制；支持 `items` 子集（未知项 → 中文参数错误）与 `port`（默认 22）；命令表外的设备类型（如 linux）整台跳过不建连接；单台连接失败不中断其他设备；取消在设备边界与核查项之间检查、已完成结果保留；设备级状态由最差项决定（fail→异常 / warn→警告 / 其余→通过）。CLI `security` 子命令（每台每项 ✅/⚠️/❌/➖ + 建议）。占位 Web 控制台卡片因改动量超本轮约定暂缺 | ✅ |
+| P1（其余规划） | 主动探测、环路在线两轮采样、known_hosts 管理；占位 Web 控制台安全核查卡片 | 📋 |
 | P2（规划） | 环路离线分析 API 化、GUI 连接 daemon（共享任务视图）、定时任务（cron 表达式内置） | 📋 |
 
 任务类型名（`POST /api/tasks` 的 `kind`）：`connectivity` / `inspect_single` /
-`inspect_batch` / `backup` / `baseline` / `traffic_send` / `traffic_recv`。
+`inspect_batch` / `backup` / `baseline` / `traffic_send` / `traffic_recv` / `security_check`。
 参数与结果结构见契约 §3/§4、本文 §4.2 与 `tests/test_service.py` 的用例（活文档）。
 
 ## 4. API 速查
@@ -221,6 +222,50 @@ curl -OJ -H "Authorization: Bearer $NETINSPECT_TOKEN" \
 无条件调用，取消/异常/权限错误都不留发包/监听线程）；参数校验错误统一
 `ValueError` → 现有 `TaskManager` 的 `failed` 语义（中文错误信息）。
 
+### 4.3 安全核查任务（P1 第四项；契约 §4 #10）
+
+不新增路由——`security_check` 只是 `POST /api/tasks` 的一个新 `kind`
+（token 鉴权、SSE 进度流、取消端点自动覆盖；未知 `kind` 仍 400）。
+契约 §9.1 的 `/security` 是前端路由建议，本服务不为其新增 HTTP 端点。
+**只读红线**：下发命令只能来自 v5 `SECURITY_CHECKS` 表（全部 display/show
+查询，单台 5 项约 11 条、每条超时 25s），严禁任何配置命令/写操作；判定
+交 v5 `judge_security_item`（经 `engine.py` 懒加载透传），服务层零复制
+判定逻辑/命令表，**不推配置**、只给修复建议。
+
+**`security_check`（安全核查）** `params`：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `devices` | list/dict | 是 | DeviceEntry 列表或 `{path: 清单文件}`（同其它任务，口令自动脱敏） |
+| `items` | list | 否 | 核查项子集：`dhcp_snooping` / `dai` / `dns` / `vlan_isolate` / `port_security`；缺省全部 5 项；未知项 → 参数错误（中文，任务 `failed`） |
+| `port` | int | 否 | SSH 端口，默认 22（`1..65535`，非法 → 参数错误） |
+
+结果（`task.result`）示例：
+
+```json
+{
+  "rows": [{
+    "host": "192.0.2.1", "devtype": "huawei", "status": "异常",
+    "items": [{"key": "dhcp_snooping", "label": "DHCP Snooping（防私接路由器抢答）",
+                "status": "fail", "detail": ["…证据摘要行…"], "advice": "…修复建议…"}],
+    "summary": {"ok": 4, "warn": 0, "fail": 1, "na": 0}
+  }],
+  "summary": {"ok": 4, "warn": 0, "fail": 1, "na": 0}
+}
+```
+
+- 设备级 `status` 由该台最差项决定：有 `fail` → **异常**；有 `warn` → **警告**；
+  其余 → **通过**（全 na 时「无法判断」的事实由 `summary.na` 体现）。
+- 归一后不在 v5 命令表的设备类型（如 `linux`）→ 整台 **跳过**（不建连接，
+  各项记 `na` + 中文说明「此设备类型暂不支持」）。
+- 单台 SSH 连接失败 → 该行 **失败** + `error`（`friendly_error` 翻译），
+  **不中断其他设备**；个别设备失败属正常业务结果（任务级仍 `ok`）。
+- 项级 `status` ∈ `ok`/`warn`/`fail`/`na`（v5 判定，如空输出 → `na`）；
+  `detail` 为证据摘要行（`_head_lines` 压缩），`advice` 为修复建议文案。
+- 取消（✂）：`stop_event` 在每台设备循环头与每个核查项之间检查，取消后
+  任务 `cancelled`、**已完成的结果行保留**（不强杀 SSH，与 GUI 行为一致）。
+- 参数校验错误统一 `ValueError` → 任务 `failed` + 中文错误信息（不裸 traceback）。
+
 ## 5. 部署
 
 ### 5.1 手动运行（开发/试用）
@@ -310,6 +355,9 @@ netinspect-cli run baseline --devices devices.txt --save
 netinspect-cli tasks / task <id> / cancel <id>
 netinspect-cli traffic-send --protocol tcp --target 192.0.2.1 --port 80,443 --duration 10
 netinspect-cli traffic-recv --port 8080 --duration 30
+netinspect-cli security --devices devices.txt                     # 安全核查（只读，缺省全 5 项）
+netinspect-cli security --host 192.0.2.1 --user admin --password-env DEV_PASS \
+    --items dhcp_snooping,dai                                      # 单机 + 核查项子集
 netinspect-cli export --task t0001-ab12cd --format html
 netinspect-cli export --task t0001-ab12cd --format csv --out ./report.csv
 netinspect-cli --json export --task t0001-ab12cd --format xlsx --out ./reports/
@@ -355,8 +403,9 @@ localStorage/sessionStorage，页面后续 fetch 与 EventSource 均通过 cooki
 | WSL 端到端：daemon 启动 → health/网关 → CLI 启动连通性任务 → SSE 进度 → 结果落盘 → 占位页面可访问 → 档案明文不落盘 | ✅ 逐项实测（2026-12-27）：health `{ok:true,version:6.5.0,5 能力}`；网关 `172.25.x.1`（WSL NAT 网关）；`POST /api/profiles` → `{"saved":"E2E","kind":"file"}` 且 `v5/profiles.json` 中 grep 明文口令 0 命中、返回视图脱敏为 `******`；`POST /api/tasks connectivity` → 任务 ok、设备级 `端口不通`（read-only 事实）；SSE 回放 4 条事件；`GET /` 200（8548 B）；`netinspect-cli status/gateways/--local run` 均正常；未知 `kind` 返回 400 |
 | 报告导出 API（P1 第二项，Windows 实测） | ✅ 全量 pytest 361 项（2026-12-27 合并上游后重跑）：`.venv-build` 无 fastapi 时 345 通过 / 16 跳过 / 0 失败；WSL xvfb + fastapi/httpx 下 361 项全通过 / 0 跳过。新增 13 个用例覆盖：三格式导出落盘（CSV BOM+固定表头、HTML 转义、xlsx Summary/Details 两表与告警浅橙高亮）、任务不存在 404 / 未完成/失败/取消 409 / 非法 format 400 / connectivity 非 csv 400、下载 200+`Content-Disposition`+按扩展名 Content-Type / `../` 与 `a/b` 与空名 400 / 不存在 404 / 无 token 401、同秒重名追加 `_1/_2` 不覆盖、openpyxl 缺失 JSON 明确报错无 traceback、CLI `export`（含 `--out` 下载与 `--json`）；ruff All checks passed |
 | 流量测试 API（P1 第三项，Windows 实测） | ✅ 全量 pytest 372 项（2026-12-28，`.venv-build` Python 3.11）：355 通过 / 17 跳过 / 0 失败（17 跳过均为缺 fastapi 的 API 用例，含新增 1 个 traffic API 用例；WSL 装 `.[dev,service]` 后应全跑）。新增 11 个用例实测：TCP 回环 recv+send（接收侧 `recv_packets>0` 且 `recv_bytes>0`；发送侧 `sent_packets>0`、`recv_packets`/`loss_packets` 为 `null`）、UDP 回环发送 `sent_packets>0`、`rate=0` → `unlimited_rate: true`、取消 30s `traffic_recv`（`cancelled`、约 1s 内结束、端口随后可重新监听）、参数校验 13+5 项（缺 target / duration=0/61/非整数 / protocol=smtp / concurrency=0/17 / packet_size 越界 / 端口非法 / 缺端口 → 均 `failed` + 中文错误、无 traceback）、monkeypatch `TrafficGenerator.start` 抛 `PermissionError` → `failed` 且错误含 root/CAP_NET_RAW 提示、后续任务不受影响、TCPServer bind 失败（端口占用）→ `failed` + 「占用」提示、TCP 打无监听端口仍 `ok`（不编数字）；CLI `--local` 实测：udp 1s 发 299 包/19136 字节（平均 298 pps）、`TCP_SYN` 归一为 `tcp-syn` 发 99 包、非法协议退出码 1；ruff All checks passed |
+| 安全核查（P1 第四项，Windows 实测） | ✅ 全量 pytest 381 项（2026-12-28，`.venv-build` Python 3.11）：364 通过 / 17 跳过 / 0 失败（17 跳过均为缺 fastapi 的 API 用例；WSL 装 `.[dev,service]` 后应全跑）。新增 9 个用例实测：正常路径（DHCP snooping 关闭→`fail`、开启且绑定表有条目→`ok`、空输出→`na`，设备级=最差项「异常/警告/通过」）、**只读白名单**（runner 收到的 cmds 全部来自 v5 `SECURITY_CHECKS` 对应厂商表且以 display/show 开头，2 台×5 项共 10 次 run_commands）、linux 类型整台跳过不建连接不下发命令、单台 SSH 失败不中断其他设备、中途取消 `cancelled` 且尽快结束/已完成部分保留、`items` 子集按 SECURITY_ORDER 排序、未知 items/非法 port → `failed` + 中文错误、CLI `security` 解析；ruff All checks passed |
 | ruff（`ruff check .`，门禁 E9/F/B 已随上游合入） | ✅ All checks passed（`netinspect_service/api.py` 8 处 B904 已补 `from exc` / `from None`） |
 | systemd 真机部署 | ⏳ 待 Linux 环境验证（单元文件为示例模板） |
-| P1 能力（token 鉴权 + 报告导出 API + 流量测试） | ✅ 均已落地（其余 P1：安全/探测/环路/known_hosts 📋） |
+| P1 能力（token 鉴权 + 报告导出 API + 流量测试 + 安全核查） | ✅ 均已落地（其余 P1：主动探测/环路采样/known_hosts 📋；占位 Web 控制台安全核查卡片 📋） |
 
 > 本文档与代码不一致时，以代码为准并回来修文档（与契约 §11 同一约定）。

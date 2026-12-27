@@ -28,6 +28,8 @@ token 只放进 Authorization 请求头，不进 URL/日志/错误输出）。
     netinspect-cli reports
     netinspect-cli traffic-send --protocol tcp --target 192.0.2.1 --port 80,443 --duration 10
     netinspect-cli traffic-recv --port 8080 --duration 30
+    netinspect-cli security --devices devices.txt              # 安全核查（只读）
+    netinspect-cli security --host 192.0.2.1 --user admin --password-env DEV_PASS
     netinspect-cli reports
     netinspect-cli export --task t0001-ab12cd --format html --out report.html
     netinspect-cli --local run connectivity --devices devices.txt
@@ -123,9 +125,9 @@ def _devices_param(value: str):
     raise SystemExit(f"--devices 需为存在的文件路径或 JSON 设备列表：{value}")
 
 
-def _password_from_env(args) -> str:
+def _password_from_env(args, what: str = "run single") -> str:
     if not getattr(args, "password_env", None):
-        raise SystemExit("run single 需要 --password-env <环境变量名>（不接受命令行明文口令）")
+        raise SystemExit(f"{what} 需要 --password-env <环境变量名>（不接受命令行明文口令）")
     value = os.environ.get(args.password_env)
     if value is None:
         raise SystemExit(f"环境变量 {args.password_env} 未设置")
@@ -269,6 +271,23 @@ def _traffic_params(args) -> dict:
     return {"port": args.port, "duration": args.duration}
 
 
+def _security_params(args) -> dict:
+    """security 子命令 → security_check 任务 params（服务端再校验）。
+    设备来源二选一：--devices（清单文件/JSON 列表）或 --host 单机
+    （口令只认 --password-env，红线 §8：不接受命令行明文口令）。"""
+    if args.devices:
+        devices = _devices_param(args.devices)
+    elif args.host:
+        devices = [{"host": args.host, "devtype": args.devtype, "user": args.user,
+                    "password": _password_from_env(args, "security 单机")}]
+    else:
+        raise SystemExit("security 需要 --devices <清单文件/JSON 列表> 或 --host <IP>")
+    params: dict = {"devices": devices, "port": args.port}
+    if args.items.strip():
+        params["items"] = [s.strip() for s in args.items.split(",") if s.strip()]
+    return params
+
+
 def _cmd_traffic(args, url: str, local) -> int:
     """提交 traffic_send / traffic_recv 任务，轮询到结束并打印结果。"""
     kind = "traffic_send" if args.cmd == "traffic-send" else "traffic_recv"
@@ -310,6 +329,76 @@ def _cmd_traffic(args, url: str, local) -> int:
         print(f"任务结束：{st.get('state')}" + (f" · {st.get('error')}" if st.get("error") else ""))
         _print_traffic_summary(st.get("result"))
     return 0 if st.get("state") == "ok" else 1
+
+
+def _cmd_security(args, url: str, local) -> int:
+    """提交 security_check 任务，轮询到结束并打印每台每项 ✅/⚠️/❌/➖ 与建议。"""
+    params = _security_params(args)
+    if local:
+        from .tasks import build_manager
+        mgr = build_manager()
+        task = mgr.start("security_check", params)
+        print(f"任务 {task.id} 已启动（本地模式）")
+        while task.ended_at is None:
+            time.sleep(0.3)
+        if args.json:
+            print(json.dumps(task.public(recent=0), ensure_ascii=False))
+        else:
+            print(f"任务结束：{task.state}" + (f" · {task.error}" if task.error else ""))
+            _print_security_summary(task.result)
+        return 0 if task.state == "ok" else 1
+
+    code, body = _http("POST", f"{url}/api/tasks",
+                       body={"kind": "security_check", "params": params}, token=args.token)
+    if code != 200:
+        print(f"启动失败 HTTP {code}: {body.get('detail') or body.get('error', '')}",
+              file=sys.stderr)
+        return 1
+    task_id = body["task_id"]
+    print(f"任务 {task_id} 已启动")
+    while True:
+        code, st = _http("GET", f"{url}/api/tasks/{task_id}", token=args.token)
+        if code != 200:
+            print(f"查询任务失败 HTTP {code}: {st.get('detail') or st.get('error', '')}",
+                  file=sys.stderr)
+            return 1
+        if st.get("ended_at") is not None:
+            break
+        time.sleep(0.5)
+    if args.json:
+        print(json.dumps(st, ensure_ascii=False))
+    else:
+        print(f"任务结束：{st.get('state')}" + (f" · {st.get('error')}" if st.get("error") else ""))
+        _print_security_summary(st.get("result"))
+    return 0 if st.get("state") == "ok" else 1
+
+
+_SECURITY_MARK = {"ok": "✅", "warn": "⚠️", "fail": "❌", "na": "➖"}
+
+
+def _print_security_summary(result) -> None:
+    """安全核查结果：每台每项标记（✅/⚠️/❌/➖）+ 证据摘要 + 修复建议。"""
+    if not isinstance(result, dict) or not isinstance(result.get("rows"), list):
+        return
+    rows = result["rows"]
+    if not rows:
+        print("\n（无设备结果）")
+        return
+    for r in rows:
+        print(f"\n== {r.get('host')} ({r.get('devtype')}) · {r.get('status', '')} ==")
+        if r.get("error"):
+            print(f"  ❌ {r['error']}")
+        for it in r.get("items", []):
+            mark = _SECURITY_MARK.get(it.get("status"), "❓")
+            print(f"  {mark} {it.get('label')} → {str(it.get('status', '')).upper()}")
+            for ln in (it.get("detail") or [])[:3]:
+                print(f"      {ln}")
+            advice = it.get("advice") or ""
+            if advice:
+                print("      建议: " + advice.replace("\n", "\n      "))
+    s = result.get("summary") or {}
+    print(f"\n全局汇总：通过 {s.get('ok', 0)} · 警告 {s.get('warn', 0)} · "
+          f"异常 {s.get('fail', 0)} · 无法判断 {s.get('na', 0)}")
 
 
 def _print_traffic_summary(result) -> None:
@@ -489,6 +578,19 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--port", type=int, required=True, help="监听端口（1~65535）")
     tr.add_argument("--duration", type=int, required=True, help="监听时长秒（1~60）")
 
+    sec = sub.add_parser("security", help="安全核查（kind=security_check；只读不推配置）")
+    sec.add_argument("--devices", default="",
+                     help="设备清单文件路径或 JSON 设备列表（与 --host 二选一）")
+    sec.add_argument("--host", default="", help="单机核查：目标 IP（与 --devices 二选一）")
+    sec.add_argument("--devtype", default="huawei", help="单机核查：设备类型")
+    sec.add_argument("--user", default="", help="单机核查：用户名")
+    sec.add_argument("--password-env", default="",
+                     help="单机核查：口令所在环境变量名（禁止明文参数）")
+    sec.add_argument("--items", default="",
+                     help="核查项子集，逗号分隔（dhcp_snooping,dai,dns,vlan_isolate,"
+                          "port_security；缺省全部 5 项）")
+    sec.add_argument("--port", type=int, default=22, help="SSH 端口（默认 22）")
+
     run = sub.add_parser("run", help="启动任务")
     run.add_argument("run_cmd", choices=sorted(_KIND_BY_CMD))
     run.add_argument("--devices", default="", help="清单文件路径或 JSON 设备列表（single 除外）")
@@ -559,6 +661,8 @@ def main(argv=None) -> int:
         return _cmd_run(args, url, args.local)
     if args.cmd in ("traffic-send", "traffic-recv"):
         return _cmd_traffic(args, url, args.local)
+    if args.cmd == "security":
+        return _cmd_security(args, url, args.local)
     return 2
 
 

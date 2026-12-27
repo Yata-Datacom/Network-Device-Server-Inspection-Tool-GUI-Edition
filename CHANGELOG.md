@@ -59,6 +59,21 @@
     `docs/LINUX_SERVICE.md` §3/§4（新增 §4.2）/§6/§7 同步更新，`tests/test_service.py`
     增补 11 个用例（TCP/UDP 回环收发、取消、参数校验、权限降级、bind 失败、
     API 全流程——无 fastapi 环境自动跳过）。
+  - **P1 第四项 安全核查落地（netinspectd）**：新增任务类型 `security_check`
+    （不新增 HTTP 路由，复用 `POST /api/tasks`，token 鉴权与 SSE 进度/取消端点
+    自动覆盖）：DeviceEntry[] → 逐台逐项**只读**核查（DHCP snooping / DAI / DNS /
+    端口隔离 / 端口安全）+ 修复建议。下发命令只来自 v5 `SECURITY_CHECKS` 表
+    （全部 display/show 查询，**严禁配置下发**），判定经 `engine.py` 懒加载透传
+    v5 `judge_security_item`——判定逻辑/命令表**零复制**；支持 `items` 子集
+    （未知项 → 中文参数错误）与 `port`（默认 22）；归一后不在命令表的设备类型
+    （如 linux）整台跳过不建连接；单台 SSH 失败不中断其他设备；取消在设备边界
+    与核查项之间检查，已完成结果保留；设备级状态由最差项决定（fail→异常 /
+    warn→警告 / 其余→通过）。CLI 新增 `security` 子命令（`--devices` 或
+    `--host`+`--password-env`，输出每台每项 ✅/⚠️/❌/➖ 与建议，支持 `--local`）；
+    `docs/LINUX_SERVICE.md` §3/§4（新增 §4.3）/§6/§7 同步更新，`tests/test_service.py`
+    增补 9 个用例（正常路径 fail/ok/na、只读白名单、linux 跳过、失败不中断、
+    取消保留部分、items 子集/未知项、CLI 解析）。占位 Web 控制台安全核查卡片
+    因改动量超本轮约定（>30 行）暂缺，后续补。
   - `packaging/netinspectd.service` systemd 单元示例。
   - pyproject：新增 `service` extra（fastapi/uvicorn/httpx，仅 Linux 部署需要）、
     入口点 `netinspectd` / `netinspect-cli`；CI 两平台安装 `.[dev,service]`。

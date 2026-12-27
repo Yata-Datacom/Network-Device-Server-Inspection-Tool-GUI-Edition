@@ -103,6 +103,21 @@ class HeadlessEngine:
     def normalize_devtype(self, raw):
         return self.base.normalize_devtype(raw)
 
+    # ── 安全核查透传（契约 §4 #10；判定逻辑/命令表 100% 在 v5，绝不复制） ──
+    @property
+    def security_checks(self) -> dict:
+        """v5 SECURITY_CHECKS：{核查项: {"label", "cmds": {厂商: [(标题, 命令)]}}}。"""
+        return self.base.SECURITY_CHECKS
+
+    @property
+    def security_order(self) -> list:
+        """v5 SECURITY_ORDER：五个核查项的默认遍历顺序。"""
+        return list(self.base.SECURITY_ORDER)
+
+    def judge_security_item(self, devtype, item, outputs):
+        """v5 judge_security_item(devtype, item, outputs) → (status, detail, advice)。"""
+        return self.base.judge_security_item(devtype, item, outputs)
+
     @property
     def default_commands(self) -> dict:
         return dict(self.base.DEFAULT_COMMANDS)

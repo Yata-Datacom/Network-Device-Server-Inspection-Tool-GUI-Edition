@@ -96,8 +96,9 @@ def _device_state(result_word: str) -> str:
     """设备级结果词 → 事件 state 词表（契约 §7）。"""
     return {"通过": "ok", "OK": "ok",
             "SSH 失败": "warning", "端口不通": "warning", "WARNING": "warning",
+            "警告": "warning", "跳过": "ok",
             "不可达": "failed", "UNREACHABLE": "failed", "FAILED": "failed",
-            "失败": "failed"}.get(result_word, "ok")
+            "失败": "failed", "异常": "failed"}.get(result_word, "ok")
 
 
 def _is_unreachable(exc: Exception) -> bool:
@@ -666,6 +667,165 @@ def make_traffic_recv_runner(engine):
     return run
 
 
+# ── 运行器：安全核查（P1 第四项；契约 §4 #10） ─────────────────────────────
+# DeviceEntry[] → 逐台逐项只读核查 + 修复建议。只读红线：下发命令只能来自
+# v5 SECURITY_CHECKS 表（全部 display/show 查询），严禁配置命令/写操作；
+# 判定交 v5 judge_security_item——服务层零复制判定逻辑/命令表。
+
+
+def _resolve_security_items(engine, params: dict) -> List[str]:
+    """items：SECURITY_ORDER 子集（缺省全部 5 项）；未知项抛 ValueError（中文）。
+    返回按 SECURITY_ORDER 顺序排列（与 GUI SecurityTestPanel 遍历顺序一致）。"""
+    order = engine.security_order
+    raw = params.get("items")
+    if raw is None:
+        return list(order)
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("items 必须是非空列表（安全核查项子集；缺省则核查全部项）")
+    wanted = set()
+    for it in raw:
+        key = str(it or "").strip()
+        if key not in order:
+            raise ValueError(f"未知的安全核查项: {it}（支持项: {', '.join(order)}）")
+        wanted.add(key)
+    return [k for k in order if k in wanted]
+
+
+def _security_worst_status(statuses: List[str]) -> str:
+    """该台设备最差项 → 设备级结果词：fail→异常、warn→警告、其余→通过
+    （na/ok 不恶化状态；全 na 时无法判断的事实由 result.summary.na 体现）。"""
+    if "fail" in statuses:
+        return "异常"
+    if "warn" in statuses:
+        return "警告"
+    return "通过"
+
+
+def make_security_check_runner(engine):
+    """安全核查（契约 §4 #10）：⏻ 长任务、✂ 可取消，**只读不推配置**。
+
+    params：
+    - devices：DeviceEntry 列表或 {path: 清单}（复用 resolve_devices）；
+    - items：SECURITY_ORDER 子集（缺省全部 5 项；未知项 → ValueError 中文错误）；
+    - port：SSH 端口（默认 22）。
+
+    流程与 v5 SecurityTestPanel._worker 对齐：normalize_devtype 归一 →
+    按 SECURITY_ORDER 遍历勾选项 → 命令取 SECURITY_CHECKS[key]["cmds"][厂商]
+    （[标题, 命令] → {标题: 命令}）→ engine.run_commands(timeout=25) →
+    回显交 engine.judge_security_item 得 (status, detail, advice)。
+    取消：task.stop_event 在每台设备循环头与每个核查项之间检查，取消时保留
+    已完成部分（行不丢）。单台连接失败不影响其它设备。
+    """
+
+    def run(task: TaskState, params: dict, emit) -> dict:
+        items = _resolve_security_items(engine, params)
+        port_raw = params.get("port", 22)
+        try:
+            port = int(port_raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"port 必须是整数: {port_raw}") from None
+        if not 1 <= port <= 65535:
+            raise ValueError(f"port 必须在 1..65535 范围内: {port_raw}")
+        devices, notes = resolve_devices(engine, params)
+        checks = engine.security_checks
+        task.progress["total"] = len(devices)
+        emit("task", "running",
+             detail=f"开始安全核查（只读，不推配置） · {len(devices)} 台 · "
+                    f"{len(items)} 项{notes}")
+        rows: List[dict] = []
+        summary = {"ok": 0, "warn": 0, "fail": 0, "na": 0}
+        for d in devices:
+            if task.stop_event.is_set():
+                break
+            host, devtype = d["host"], d["devtype"]
+            devtype_n = str(engine.normalize_devtype(devtype)).lower()
+            user, pwd = d.get("user", ""), d.get("password", "")
+            task.progress["current"] = host
+            row = {"host": host, "devtype": devtype_n, "status": "",
+                   "items": [], "summary": {"ok": 0, "warn": 0, "fail": 0, "na": 0}}
+            # 设备类型不在 v5 命令表（如 linux）→ 整台跳过、不建连接
+            supported = [k for k in items if checks[k]["cmds"].get(devtype_n)]
+            if not supported:
+                row["status"] = "跳过"
+                for key in items:
+                    spec = checks[key]
+                    row["items"].append({
+                        "key": key, "label": spec["label"], "status": "na",
+                        "detail": [f"此设备类型（{devtype_n}）暂不支持安全核查"
+                                   "（仅支持 huawei/cisco/h3c/ruijie）"],
+                        "advice": ""})
+                    row["summary"]["na"] += 1
+                    summary["na"] += 1
+                rows.append(row)
+                task.progress["done"] += 1
+                emit("device", _device_state("跳过"), device=host,
+                     detail="跳过（此设备类型暂不支持安全核查）", payload=row)
+                continue
+            client = engine.create_client()
+            try:
+                engine.ssh_connect(client, host, port, user, pwd, timeout=10)
+            except Exception as exc:
+                engine.close_client(client)
+                row["status"] = "失败"
+                row["error"] = engine.friendly_error(exc)[:200]
+                rows.append(row)
+                task.progress["done"] += 1
+                emit("device", _device_state("失败"), device=host,
+                     detail=row["error"], payload=row)
+                continue
+            cancelled_mid = False
+            for key in items:
+                if task.stop_event.is_set():
+                    cancelled_mid = True
+                    break
+                spec = checks[key]
+                cmds = spec["cmds"].get(devtype_n)
+                if not cmds:      # 理论上 supported 已过滤，防御性处理
+                    row["items"].append({
+                        "key": key, "label": spec["label"], "status": "na",
+                        "detail": [f"此设备类型（{devtype_n}）暂不支持"], "advice": ""})
+                    row["summary"]["na"] += 1
+                    summary["na"] += 1
+                    continue
+                try:
+                    cmds_dict = {t: c for t, c in cmds}   # [标题, 命令] → {标题: 命令}
+                    outputs = engine.run_commands(client, devtype_n, cmds_dict, timeout=25)
+                    status, detail, advice = engine.judge_security_item(
+                        devtype_n, key, outputs)
+                except Exception as exc:
+                    status, detail = "na", [f"命令执行失败: {engine.friendly_error(exc)[:160]}"]
+                    advice = ""
+                row["items"].append({"key": key, "label": spec["label"], "status": status,
+                                     "detail": detail, "advice": advice})
+                row["summary"][status] = row["summary"].get(status, 0) + 1
+                summary[status] = summary.get(status, 0) + 1
+            engine.close_client(client)
+            if cancelled_mid:
+                # 取消发生在核查项之间：只保留已完成的部分（一项都没有则不留行）
+                if row["items"]:
+                    row["status"] = _security_worst_status(
+                        [it["status"] for it in row["items"]])
+                    rows.append(row)
+                    task.progress["done"] += 1
+                    emit("device", _device_state(row["status"]), device=host,
+                         detail=f"{row['status']}（中途取消，仅保留已完成项）",
+                         payload=row)
+                break
+            row["status"] = _security_worst_status([it["status"] for it in row["items"]])
+            rows.append(row)
+            task.progress["done"] += 1
+            emit("device", _device_state(row["status"]), device=host,
+                 detail=row["status"], payload=row)
+        if task.stop_event.is_set():
+            emit("task", "cancelled",
+                 detail=f"已取消，保留已完成结果 · {len(rows)} 台")
+        else:
+            emit("task", "ok", detail=f"安全核查完成 · {len(rows)} 台")
+        return {"rows": rows, "summary": summary}
+
+    return run
+
+
 # ── 管理器装配 ────────────────────────────────────────────────────────────
 
 def build_manager(engine=None) -> TaskManager:
@@ -679,6 +839,7 @@ def build_manager(engine=None) -> TaskManager:
     mgr.register("baseline", make_baseline_runner(engine))
     mgr.register("traffic_send", make_traffic_send_runner(engine))
     mgr.register("traffic_recv", make_traffic_recv_runner(engine))
+    mgr.register("security_check", make_security_check_runner(engine))
     return mgr
 
 

@@ -110,6 +110,19 @@ class FakeEngine:
     def smoke_commands(self):
         return {"huawei": "display version"}
 
+    # 安全核查接缝：委托真实 v5 SECURITY_CHECKS / judge_security_item，
+    # 测试验证的是真实判定逻辑（与报告生成接缝同一思路）
+    @property
+    def security_checks(self):
+        return self._report_base().SECURITY_CHECKS
+
+    @property
+    def security_order(self):
+        return list(self._report_base().SECURITY_ORDER)
+
+    def judge_security_item(self, devtype, item, outputs):
+        return self._report_base().judge_security_item(devtype, item, outputs)
+
     def detect_gateways(self):
         return list(self.gateways)
 
@@ -166,6 +179,24 @@ class FakeEngine:
 
     def config_hash(self, text):
         return "abcd1234ef56" + str(len(text))
+
+
+class FakeSecurityEngine(FakeEngine):
+    """安全核查测试引擎：记录 run_commands 收到的 cmds（只读白名单断言用），
+    并按命令标题返回受控回显（sec_text，未设置的标题回空串）；
+    cmd_sleep 模拟单条命令耗时（取消测试用）。"""
+
+    def __init__(self, *args, sec_text=None, cmd_sleep=0.0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.sec_text = sec_text or {}
+        self.cmd_sleep = cmd_sleep
+        self.received_cmds = []            # [(devtype, {标题: 命令})]
+
+    def run_commands(self, client, devtype, cmds, timeout=30, silence_rounds=20):
+        self.received_cmds.append((devtype, dict(cmds)))
+        if self.cmd_sleep:
+            time.sleep(self.cmd_sleep)
+        return {title: self.sec_text.get(title, "") for title in cmds}
 
 
 def _wait_task(mgr, task_id, timeout=10.0):
@@ -1455,3 +1486,211 @@ def test_api_traffic_send_full_flow(tmp_path):
     # 未知 kind 仍 400
     r = client.post("/api/tasks", json={"kind": "nope", "params": {}}, headers=h)
     assert r.status_code == 400
+
+
+# ── 10. 安全核查（security_check，P1 第四项；契约 §4 #10） ─────────────────
+# 判定委托真实 v5 judge_security_item / SECURITY_CHECKS（经 FakeEngine 接缝），
+# 不碰真实网络与 SSH；只读约束用「收到的 cmds 白名单断言」验证。
+
+def test_security_check_runner_statuses(tmp_path):
+    """正常路径：假回显命中 v5 judge 关键字——DHCP snooping 关闭→fail、
+    DAI/DNS/端口隔离/端口安全开启→ok；设备级=异常（最差项决定）。"""
+    eng = FakeSecurityEngine(tmp_path, sec_text={
+        "DHCP Snooping": "DHCP Snooping is disabled",
+        "ARP DHCP-Snooping": "ARP DHCP-snooping detect enabled",
+        "DHCP 地址池": "IP pool: vlan10\ndns-server 114.114.114.114",
+        "端口隔离": "port-isolate group 1: enable",
+        "端口安全": "Port-security enable",
+    })
+    mgr = build_manager(eng)
+    task = mgr.start("security_check",
+                     {"devices": [{"host": "192.0.2.1", "devtype": "huawei"}]})
+    done = _wait_task(mgr, task.id)
+    assert done.state == "ok"                     # runner 正常跑完（业务结论不算任务失败）
+    row = done.result["rows"][0]
+    assert row["host"] == "192.0.2.1" and row["devtype"] == "huawei"
+    assert row["status"] == "异常"                # 有 fail → 异常
+    assert [it["key"] for it in row["items"]] == list(eng.security_order)
+    by_key = {it["key"]: it for it in row["items"]}
+    assert by_key["dhcp_snooping"]["status"] == "fail"
+    assert by_key["dai"]["status"] == "ok"
+    assert by_key["dns"]["status"] == "ok"
+    assert by_key["vlan_isolate"]["status"] == "ok"
+    assert by_key["port_security"]["status"] == "ok"
+    assert by_key["dhcp_snooping"]["advice"]     # fail 必须带修复建议
+    assert row["summary"] == {"ok": 4, "warn": 0, "fail": 1, "na": 0}
+    assert done.result["summary"] == {"ok": 4, "warn": 0, "fail": 1, "na": 0}
+    assert eng.closed == 1                        # 通道必关
+    states = [e.state for e in done.events if e.kind == "device"]
+    assert states == ["failed"]                   # 异常 → failed 词表（契约 §7）
+
+
+def test_security_check_dhcp_enabled_with_binding_ok(tmp_path):
+    """DHCP snooping 开启且绑定表有条目 → ok；其余空回显项按 v5 判定
+    （空输出 → na，vlan_isolate 空输出兜底 → warn）。"""
+    eng = FakeSecurityEngine(tmp_path, sec_text={
+        "DHCP Snooping": "DHCP Snooping is enabled",
+        "绑定表 user-bind": "MAC Address   IP Address    VLAN\n"
+                            "00:11:22:33:44:55  192.0.2.10  10",
+    })
+    mgr = build_manager(eng)
+    done = _wait_task(mgr, mgr.start("security_check", {
+        "devices": [{"host": "192.0.2.1", "devtype": "huawei"}]}).id)
+    assert done.state == "ok"
+    row = done.result["rows"][0]
+    by_key = {it["key"]: it for it in row["items"]}
+    assert by_key["dhcp_snooping"]["status"] == "ok"
+    assert row["summary"] == {"ok": 1, "warn": 1, "fail": 0, "na": 3}
+    assert row["status"] == "警告"                # 有 warn → 警告
+
+
+def test_security_check_empty_outputs_na(tmp_path):
+    """全部空回显：dhcp/dai/dns/port_security → na（无输出无法判断）；
+    vlan_isolate 空输出按 v5 judge 兜底 → warn；设备级=警告。"""
+    eng = FakeSecurityEngine(tmp_path)            # sec_text 空 → 所有标题回 ""
+    mgr = build_manager(eng)
+    done = _wait_task(mgr, mgr.start("security_check", {
+        "devices": [{"host": "192.0.2.1", "devtype": "huawei"}]}).id)
+    assert done.state == "ok"
+    row = done.result["rows"][0]
+    by_key = {it["key"]: it for it in row["items"]}
+    assert by_key["dhcp_snooping"]["status"] == "na"
+    assert by_key["dai"]["status"] == "na"
+    assert by_key["dns"]["status"] == "na"
+    assert by_key["vlan_isolate"]["status"] == "warn"
+    assert by_key["port_security"]["status"] == "na"
+    assert row["status"] == "警告"
+    assert row["summary"] == {"ok": 0, "warn": 1, "fail": 0, "na": 4}
+
+
+def test_security_check_readonly_commands_whitelist(tmp_path):
+    """只读约束（红线）：runner 向 run_commands 传入的命令集必须全部来自
+    v5 SECURITY_CHECKS 对应厂商表，且都是 display/show 查询——绝无配置/写命令。"""
+    eng = FakeSecurityEngine(tmp_path, devices=[
+        ("192.0.2.1", "huawei", "admin", "p", []),
+        ("192.0.2.2", "cisco", "admin", "p", []),
+    ])
+    mgr = build_manager(eng)
+    done = _wait_task(mgr, mgr.start("security_check",
+                                     {"devices": {"path": "x.txt"}}).id)
+    assert done.state == "ok"
+    assert len(eng.received_cmds) == 10           # 2 台 × 5 项，每项一次 run_commands
+    base = eng._report_base()
+    whitelist = {cmd for spec in base.SECURITY_CHECKS.values()
+                 for pairs in spec["cmds"].values() for _t, cmd in pairs}
+    for devtype, cmds in eng.received_cmds:
+        assert cmds                                # 命令集非空
+        vendor_titles = {t for spec in base.SECURITY_CHECKS.values()
+                         for t, _c in spec["cmds"].get(devtype, [])}
+        assert set(cmds) <= vendor_titles          # 标题来自 v5 表
+        for _title, cmd in cmds.items():
+            assert cmd in whitelist, f"命令不在 SECURITY_CHECKS 表内: {cmd}"
+            assert cmd.lower().startswith(("display ", "show "))   # 只读查询
+
+
+def test_security_check_unsupported_devtype_skipped(tmp_path):
+    """不支持的设备类型（linux）→ 整台跳过、不建连接、不崩（任务仍 ok）。"""
+    eng = FakeSecurityEngine(tmp_path,
+                             devices=[("192.0.2.3", "linux", "root", "p", [])],
+                             ssh_raises=RuntimeError("此类型不应发起连接"))
+    mgr = build_manager(eng)
+    done = _wait_task(mgr, mgr.start("security_check",
+                                     {"devices": {"path": "x.txt"}}).id)
+    assert done.state == "ok"
+    row = done.result["rows"][0]
+    assert row["status"] == "跳过"
+    assert len(row["items"]) == 5
+    assert all(it["status"] == "na" for it in row["items"])
+    assert all(any("暂不支持" in ln for ln in it["detail"]) for it in row["items"])
+    assert row["summary"] == {"ok": 0, "warn": 0, "fail": 0, "na": 5}
+    assert done.result["summary"] == {"ok": 0, "warn": 0, "fail": 0, "na": 5}
+    assert eng.closed == 0                         # 跳过 = 从未连接
+    assert eng.received_cmds == []                # 从未下发命令
+
+
+def test_security_check_ssh_failure_row_and_others_continue(tmp_path):
+    """单台连接失败 → 该行「失败」+ friendly_error 翻译，不中断其他设备。"""
+    eng = FakeSecurityEngine(tmp_path, devices=[
+        ("192.0.2.1", "huawei", "admin", "p", []),
+        ("192.0.2.2", "huawei", "admin", "p", []),
+    ])
+    real_connect = eng.ssh_connect
+
+    def connect(client, host, port, user, pwd, timeout=10):
+        if host == "192.0.2.1":
+            raise ConnectionRefusedError("Connection refused")
+        return real_connect(client, host, port, user, pwd, timeout)
+
+    eng.ssh_connect = connect
+    mgr = build_manager(eng)
+    done = _wait_task(mgr, mgr.start("security_check",
+                                     {"devices": {"path": "x.txt"}}).id)
+    assert done.state == "ok"                     # 个别设备失败属正常业务结果
+    by_host = {r["host"]: r for r in done.result["rows"]}
+    assert by_host["192.0.2.1"]["status"] == "失败"
+    assert "Connection refused" in by_host["192.0.2.1"]["error"]
+    assert by_host["192.0.2.2"]["status"] == "警告"   # 空回显 → 4 na + 1 warn
+    assert eng.closed == 2                        # 失败/成功设备通道都关
+
+
+def test_security_check_cancel_keeps_partial(tmp_path):
+    """取消：中途 cancel → 状态 cancelled、核查项之间尽快结束、已完成部分保留。"""
+    eng = FakeSecurityEngine(tmp_path, cmd_sleep=0.25, devices=[
+        ("192.0.2.1", "huawei", "admin", "p", []),
+        ("192.0.2.2", "huawei", "admin", "p", []),
+    ])
+    mgr = build_manager(eng)
+    task = mgr.start("security_check", {"devices": {"path": "x.txt"}})
+    deadline = time.time() + 5
+    while time.time() < deadline and mgr.get(task.id).state != "running":
+        time.sleep(0.05)
+    time.sleep(0.3)                               # 第一台逐项核查途中取消
+    mgr.cancel(task.id)
+    t_cancel = time.time()
+    done = _wait_task(mgr, task.id, timeout=10)
+    assert done.state == "cancelled"
+    assert done.ended_at - t_cancel < 2.5         # 取消在核查项之间生效，尽快结束
+    rows = done.result["rows"]
+    assert len(rows) <= 1                         # 第二台未开始
+    if rows:                                      # 已开工的设备保留已完成项
+        assert rows[0]["host"] == "192.0.2.1"
+        assert 1 <= len(rows[0]["items"]) < 5
+    assert any(e.kind == "task" and e.state == "cancelled" for e in done.events)
+
+
+def test_security_check_items_subset_and_unknown_item(tmp_path):
+    """items 子集生效（按 SECURITY_ORDER 序）；未知 items → failed + 中文错误。"""
+    eng = FakeSecurityEngine(tmp_path)
+    mgr = build_manager(eng)
+    device = {"host": "192.0.2.1", "devtype": "huawei"}
+    done = _wait_task(mgr, mgr.start("security_check", {
+        "devices": [device], "items": ["port_security", "dhcp_snooping"]}).id)
+    assert done.state == "ok"
+    assert [it["key"] for it in done.result["rows"][0]["items"]] == \
+        ["dhcp_snooping", "port_security"]        # 子集按 SECURITY_ORDER 排序
+    done = _wait_task(mgr, mgr.start("security_check", {
+        "devices": [device], "items": ["dhcp_snooping", "bogus_item"]}).id)
+    assert done.state == "failed"
+    assert "未知" in done.error and "bogus_item" in done.error
+    assert "dhcp_snooping" in done.error          # 错误信息列出支持项
+    assert "Traceback" not in done.error
+    # port 非法 → failed + 中文（不裸 traceback）
+    done = _wait_task(mgr, mgr.start("security_check", {
+        "devices": [device], "port": 0}).id)
+    assert done.state == "failed" and "port" in done.error
+    done = _wait_task(mgr, mgr.start("security_check", {
+        "devices": [device], "port": "abc"}).id)
+    assert done.state == "failed" and "port" in done.error
+
+
+def test_cli_parser_security():
+    args = build_parser().parse_args(
+        ["security", "--devices", "devices.txt",
+         "--items", "dhcp_snooping,dai", "--port", "2222"])
+    assert args.cmd == "security" and args.devices == "devices.txt"
+    assert args.items == "dhcp_snooping,dai" and args.port == 2222
+    args = build_parser().parse_args(
+        ["security", "--host", "192.0.2.1", "--devtype", "cisco",
+         "--user", "admin", "--password-env", "DEV_PASS"])
+    assert args.host == "192.0.2.1" and args.devtype == "cisco"
+    assert args.user == "admin" and args.password_env == "DEV_PASS"
