@@ -1,0 +1,572 @@
+"""netinspect_service.tasks —— 任务管理器与能力运行器。
+
+设计（对齐 docs/INTERFACE_CONTRACT.md §4/§5）：
+- 一项「能力」= 一个注册到 TaskManager 的 runner(kind)；runner 是纯编排：
+  调 HeadlessEngine 的接缝方法，发事件（契约 §5.2 词表），返回结构化结果。
+  **不含业务逻辑**——SSH 怪癖/判据/解析全在引擎里。
+- 任务级状态机：pending → running → ok | failed | cancelled。
+  设备级终态（OK/FAILED/UNREACHABLE/WARNING/通过/…）在事件与结果里，
+  任务级 ok 表示「runner 正常跑完」（个别设备失败属于正常业务结果）。
+- 取消：task.stop_event（threading.Event）；runner 在设备边界检查，
+  当前命令跑完才停（不强杀 SSH，与 GUI 行为一致）。
+- 事件/params 一律过 _redact：password 类字段永不出现在对外视图（红线 §8.2）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import threading
+import time
+import uuid
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional
+
+# ── 事件/任务模型 ─────────────────────────────────────────────────────────
+
+_REDACT_KEYS = {"password", "pwd", "secret", "token"}
+
+
+def _redact(obj: Any) -> Any:
+    """递归把 password/pwd/secret/token 类字段的值替换为 ******。"""
+    if isinstance(obj, dict):
+        return {k: ("******" if k.lower() in _REDACT_KEYS and v else _redact(v))
+                for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact(v) for v in obj]
+    return obj
+
+
+@dataclass
+class TaskEvent:
+    """进度事件（契约 §5.2）。kind: task|device|log|done。"""
+    kind: str
+    task_id: str = ""
+    state: str = ""
+    device: str = ""
+    detail: str = ""
+    payload: Any = None
+    ts: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict:
+        d = {"kind": self.kind, "task_id": self.task_id, "state": self.state,
+             "device": self.device, "detail": self.detail, "ts": self.ts}
+        if self.payload is not None:
+            d["payload"] = _redact(self.payload)
+        return d
+
+
+@dataclass
+class TaskState:
+    id: str
+    kind: str
+    params: dict
+    state: str = "pending"          # pending|running|ok|failed|cancelled
+    created_at: float = field(default_factory=time.time)
+    started_at: Optional[float] = None
+    ended_at: Optional[float] = None
+    progress: dict = field(default_factory=lambda: {"done": 0, "total": 0, "current": ""})
+    events: deque = field(default_factory=lambda: deque(maxlen=1000))
+    result: Any = None
+    error: Optional[str] = None
+    stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
+
+    def public(self, recent: int = 50) -> dict:
+        """对外视图：JSON 安全、参数脱敏、只带最近 N 条事件与完整结果。"""
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "state": self.state,
+            "params": _redact(self.params),
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
+            "progress": dict(self.progress),
+            "error": self.error,
+            "result": self.result,
+            "events": [e.to_dict() for e in list(self.events)[-recent:]],
+        }
+
+
+def _device_state(result_word: str) -> str:
+    """设备级结果词 → 事件 state 词表（契约 §7）。"""
+    return {"通过": "ok", "OK": "ok",
+            "SSH 失败": "warning", "端口不通": "warning", "WARNING": "warning",
+            "不可达": "failed", "UNREACHABLE": "failed", "FAILED": "failed",
+            "失败": "failed"}.get(result_word, "ok")
+
+
+def _is_unreachable(exc: Exception) -> bool:
+    if isinstance(exc, (socket.timeout, ConnectionRefusedError, ConnectionResetError)):
+        return True
+    low = str(exc).lower()
+    return any(w in low for w in ("timed out", "timeout", "refused", "unreachable", "不可达"))
+
+
+# ── 任务管理器 ────────────────────────────────────────────────────────────
+
+Runner = Callable[[TaskState, dict, Callable], Any]
+
+
+class TaskManager:
+    def __init__(self):
+        self._tasks: Dict[str, TaskState] = {}
+        self._runners: Dict[str, Runner] = {}
+        self._lock = threading.Lock()
+        self._counter = 0
+
+    def register(self, kind: str, runner: Runner) -> None:
+        self._runners[kind] = runner
+
+    def kinds(self) -> List[str]:
+        return sorted(self._runners)
+
+    def start(self, kind: str, params: Optional[dict] = None) -> TaskState:
+        if kind not in self._runners:
+            raise KeyError(f"未注册的任务类型: {kind}（可用: {', '.join(self.kinds())}）")
+        with self._lock:
+            self._counter += 1
+            task = TaskState(id=f"t{self._counter:04d}-{uuid.uuid4().hex[:6]}",
+                             kind=kind, params=params or {})
+            self._tasks[task.id] = task
+        threading.Thread(target=self._run_task, args=(task,), daemon=True,
+                         name=f"netinspect-task-{task.id}").start()
+        return task
+
+    def _run_task(self, task: TaskState) -> None:
+        task.state = "running"
+        task.started_at = time.time()
+
+        def emit(kind: str, state: str = "", device: str = "",
+                 detail: str = "", payload: Any = None) -> None:
+            task.events.append(TaskEvent(kind=kind, task_id=task.id, state=state,
+                                         device=device, detail=detail, payload=payload))
+
+        try:
+            task.result = self._runners[task.kind](task, task.params, emit)
+            task.state = "cancelled" if task.stop_event.is_set() else "ok"
+        except Exception as exc:  # runner 自身崩溃（业务性设备失败不算）
+            task.error = str(exc)
+            task.state = "failed"
+            emit("log", state="failed", detail=str(exc)[:300])
+        finally:
+            task.ended_at = time.time()
+            emit("done", state=task.state,
+                 detail=task.error or "")
+
+    def get(self, task_id: str) -> TaskState:
+        with self._lock:
+            task = self._tasks.get(task_id)
+        if task is None:
+            raise KeyError(task_id)
+        return task
+
+    def list(self) -> List[dict]:
+        with self._lock:
+            tasks = sorted(self._tasks.values(), key=lambda t: t.created_at)
+        return [t.public(recent=5) for t in tasks]
+
+    def cancel(self, task_id: str) -> dict:
+        task = self.get(task_id)
+        task.stop_event.set()
+        return task.public()
+
+
+# ── 设备参数归一 ──────────────────────────────────────────────────────────
+
+def resolve_devices(engine, params: dict):
+    """返回 (devices, notes)。params["devices"] 支持两种：
+    DeviceEntry dict 列表，或 {"path": 清单文件}。
+    文件解析走引擎 _parse_device_file（txt/xlsx 规则与 GUI 完全一致）。"""
+    src = params.get("devices")
+    if isinstance(src, dict) and src.get("path"):
+        devices, errors = engine.parse_devices(src["path"])
+        out = [{"host": d[0], "devtype": d[1], "user": d[2],
+                "password": d[3], "commands": list(d[4] or [])} for d in devices]
+        notes = f"（{len(errors)} 行被忽略）" if errors else ""
+        return out, notes
+    if isinstance(src, list):
+        return [dict(d) for d in src], ""
+    raise ValueError("params.devices 必须是 DeviceEntry 列表或 {path: 清单文件}")
+
+
+def _normalize_commands(raw) -> Dict[str, str]:
+    """命令集归一：{标题: 命令} 原样；[命令,...] → {"命令1": c1, ...}。"""
+    if isinstance(raw, dict):
+        return {str(k): str(v) for k, v in raw.items()}
+    if isinstance(raw, list):
+        return {f"Cmd{i + 1}": str(c) for i, c in enumerate(raw) if str(c).strip()}
+    return {}
+
+
+# ── 运行器：连通性测试 ────────────────────────────────────────────────────
+
+def make_connectivity_runner(engine):
+    """编排逻辑与 netinspect_tests._conn_worker 一致（结果词表见契约 §7.2）。"""
+
+    def run(task: TaskState, params: dict, emit) -> dict:
+        devices, notes = resolve_devices(engine, params)
+        task.progress["total"] = len(devices)
+        emit("task", "running", detail=f"开始连通性测试 · {len(devices)} 台{notes}")
+        smoke = bool(params.get("smoke", True))
+        rows: List[dict] = []
+        for d in devices:
+            if task.stop_event.is_set():
+                emit("task", "cancelled", detail="已取消，保留已完成结果")
+                return {"rows": rows, "cancelled": True}
+            host, devtype = d["host"], d["devtype"]
+            user, pwd = d.get("user", ""), d.get("password", "")
+            task.progress["current"] = host
+            started = time.perf_counter()
+            ping_ok, rtts, _err = engine.icmp_ping(host, count=1, timeout=1.5)
+            ping_text = f"{rtts[0]:.0f}ms" if rtts else ("通" if ping_ok else "不通")
+            tcp_ok, tcp_info = engine.tcp_check(host, 22)
+            ssh_text, detail = "未测", tcp_info
+            if tcp_ok:
+                client = engine.create_client()
+                try:
+                    engine.ssh_connect(client, host, 22, user, pwd, timeout=6)
+                    ssh_text = "成功"
+                    if smoke:
+                        cmds = engine.smoke_commands
+                        cmd = cmds.get(str(devtype).lower(), cmds.get("huawei", ""))
+                        out = engine.run_commands(client, devtype, {"smoke": cmd}, timeout=8)
+                        text = (out.get("smoke") or "").strip()
+                        detail = next((ln.strip() for ln in text.splitlines()
+                                       if ln.strip()), "命令无输出")[:160]
+                except Exception as exc:
+                    ssh_text = "失败"
+                    detail = engine.friendly_error(exc)[:160]
+                finally:
+                    engine.close_client(client)
+            elapsed = f"{(time.perf_counter() - started):.1f}s"
+            if ping_ok and tcp_ok and ssh_text == "成功":
+                result = "通过"
+            elif tcp_ok and ssh_text == "失败":
+                result = "SSH 失败"
+            elif ping_ok:
+                result = "端口不通"
+            else:
+                result = "不可达"
+            row = {"host": host, "type": devtype, "ping": ping_text,
+                   "tcp": "通" if tcp_ok else "不通", "ssh": ssh_text,
+                   "ms": elapsed, "result": result, "detail": detail}
+            rows.append(row)
+            task.progress["done"] += 1
+            emit("device", _device_state(result), device=host,
+                 detail=result, payload=row)
+        emit("task", "ok", detail=f"测试完成 · {len(rows)} 台")
+        return {"rows": rows}
+
+    return run
+
+
+# ── 运行器：巡检（单机 = 单元素批量） ─────────────────────────────────────
+
+def make_inspect_runner(engine):
+    def run(task: TaskState, params: dict, emit) -> dict:
+        devices, notes = resolve_devices(engine, params)
+        concurrency = max(1, min(10, int(params.get("concurrency", 3))))
+        cmd_timeout = float(params.get("command_timeout", 30))
+        override = _normalize_commands(params.get("commands") or {})
+        task.progress["total"] = len(devices)
+        emit("task", "running", detail=f"开始巡检 · {len(devices)} 台 · 并发 {concurrency}{notes}")
+        results: List[dict] = []
+        lock = threading.Lock()
+
+        def one(d: dict) -> None:
+            if task.stop_event.is_set():
+                return
+            host, devtype = d["host"], d["devtype"]
+            user, pwd = d.get("user", ""), d.get("password", "")
+            task.progress["current"] = host
+            cmds = override or _normalize_commands(d.get("commands")) \
+                or dict(engine.default_commands.get(str(engine.normalize_devtype(devtype)).lower(), {}))
+            client = engine.create_client()
+            try:
+                engine.ssh_connect(client, host, 22, user, pwd, timeout=8)
+                out = engine.run_commands(client, devtype, cmds, timeout=cmd_timeout)
+                alerts: List[dict] = []
+                for title, text in out.items():
+                    alerts.extend(engine.detect_anomalies(devtype, title, text or ""))
+                status = "WARNING" if alerts else "OK"
+                row = {"host": host, "devtype": devtype, "status": status,
+                       "cmds_output": [{"title": t, "output": o} for t, o in out.items()],
+                       "alerts": alerts}
+            except Exception as exc:
+                status = "UNREACHABLE" if _is_unreachable(exc) else "FAILED"
+                row = {"host": host, "devtype": devtype, "status": status,
+                       "cmds_output": [], "alerts": [],
+                       "error": engine.friendly_error(exc)[:200]}
+            finally:
+                engine.close_client(client)
+            with lock:
+                results.append(row)
+                task.progress["done"] += 1
+            emit("device", _device_state(status), device=host,
+                 detail=row.get("error", status), payload=row)
+
+        if concurrency == 1 or len(devices) == 1:
+            for d in devices:
+                one(d)
+        else:
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                list(pool.map(one, devices))
+        emit("task", "cancelled" if task.stop_event.is_set() else "ok",
+             detail=f"巡检结束 · 完成 {task.progress['done']}/{len(devices)}")
+        return {"results": results}
+
+    return run
+
+
+# ── 运行器：配置备份 ──────────────────────────────────────────────────────
+
+def make_backup_runner(engine):
+    def run(task: TaskState, params: dict, emit) -> dict:
+        devices, notes = resolve_devices(engine, params)
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        out_dir = params.get("output_dir") or engine.backup_dir
+        task.progress["total"] = len(devices)
+        emit("task", "running", detail=f"开始备份 · {len(devices)} 台{notes}")
+        saved, skipped = 0, 0
+        for d in devices:
+            if task.stop_event.is_set():
+                emit("task", "cancelled", detail="已取消，保留已完成备份")
+                break
+            host, devtype = d["host"], d["devtype"]
+            devtype_n = str(engine.normalize_devtype(devtype)).lower()
+            if devtype_n == "linux" or devtype_n not in engine.config_commands:
+                skipped += 1
+                emit("device", "ok", device=host,
+                     detail=f"跳过（{devtype or '未知类型'} 不做配置备份）")
+                continue
+            task.progress["current"] = host
+            client = engine.create_client()
+            try:
+                engine.ssh_connect(client, host, 22, d.get("user", ""),
+                                   d.get("password", ""), timeout=8)
+                out = engine.run_commands(client, devtype,
+                                          {"config": engine.config_commands[devtype_n]},
+                                          timeout=60)
+                text = (out.get("config") or "").strip()
+                if not text:
+                    raise RuntimeError("配置命令无输出")
+                dev_dir = os.path.join(out_dir, devtype_n, host)
+                os.makedirs(dev_dir, exist_ok=True)
+                path = os.path.join(dev_dir, f"{host}_{ts}.cfg")
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                saved += 1
+                emit("device", "ok", device=host, detail=f"已备份 {os.path.basename(path)}",
+                     payload={"path": path, "bytes": len(text)})
+            except Exception as exc:
+                emit("device", "failed", device=host,
+                     detail=engine.friendly_error(exc)[:200])
+            finally:
+                engine.close_client(client)
+            task.progress["done"] += 1
+        emit("task", "cancelled" if task.stop_event.is_set() else "ok",
+             detail=f"备份结束 · 成功 {saved} · 跳过 {skipped}")
+        return {"saved": saved, "skipped": skipped, "dir": out_dir}
+
+    return run
+
+
+# ── 运行器：配置基线 ──────────────────────────────────────────────────────
+
+def make_baseline_runner(engine):
+    def run(task: TaskState, params: dict, emit) -> dict:
+        devices, notes = resolve_devices(engine, params)
+        save = bool(params.get("save", False))
+        task.progress["total"] = len(devices)
+        emit("task", "running", detail=f"开始基线检查 · {len(devices)} 台{notes}")
+        rows: List[dict] = []
+        os.makedirs(engine.baseline_dir, exist_ok=True)
+        for d in devices:
+            if task.stop_event.is_set():
+                emit("task", "cancelled", detail="已取消")
+                break
+            host, devtype = d["host"], d["devtype"]
+            devtype_n = str(engine.normalize_devtype(devtype)).lower()
+            task.progress["current"] = host
+            if devtype_n not in engine.config_commands:
+                rows.append({"host": host, "type": devtype, "status": "跳过",
+                             "added": "", "deleted": "", "baseline": "",
+                             "detail": "该类型不做配置基线"})
+                emit("device", "ok", device=host, detail="跳过")
+                continue
+            client = engine.create_client()
+            try:
+                engine.ssh_connect(client, host, 22, d.get("user", ""),
+                                   d.get("password", ""), timeout=8)
+                out = engine.run_commands(client, devtype,
+                                          {"config": engine.config_commands[devtype_n]},
+                                          timeout=20)
+                config = (out.get("config") or "").strip()
+                path = os.path.join(engine.baseline_dir, engine.baseline_name(host))
+                old = ""
+                if os.path.exists(path):
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        old = fh.read()
+                status, added, deleted = engine.baseline_compare(old, config)
+                stamp = ""
+                if os.path.exists(path):
+                    stamp = time.strftime("%Y-%m-%d %H:%M",
+                                          time.localtime(os.path.getmtime(path)))
+                if save and config:
+                    with open(path, "w", encoding="utf-8") as fh:
+                        fh.write(config)
+                    status = "新基线" if not old else "已保存"
+                rows.append({"host": host, "type": devtype, "status": status,
+                             "added": added, "deleted": deleted, "baseline": stamp,
+                             "detail": f"sha256 {engine.config_hash(config)[:12]}"})
+                emit("device", _device_state({"一致": "OK", "已变更": "WARNING",
+                                              "新基线": "OK"}.get(status, "FAILED")),
+                     device=host, detail=status, payload=rows[-1])
+            except Exception as exc:
+                rows.append({"host": host, "type": devtype, "status": "失败",
+                             "added": "", "deleted": "", "baseline": "",
+                             "detail": engine.friendly_error(exc)[:160]})
+                emit("device", "failed", device=host, detail="失败")
+            finally:
+                engine.close_client(client)
+            task.progress["done"] += 1
+        emit("task", "cancelled" if task.stop_event.is_set() else "ok",
+             detail=f"基线检查结束 · {len(rows)} 台")
+        return {"rows": rows}
+
+    return run
+
+
+# ── 管理器装配 ────────────────────────────────────────────────────────────
+
+def build_manager(engine=None) -> TaskManager:
+    from .engine import HeadlessEngine
+    engine = engine or HeadlessEngine()
+    mgr = TaskManager()
+    mgr.register("connectivity", make_connectivity_runner(engine))
+    mgr.register("inspect_single", make_inspect_runner(engine))
+    mgr.register("inspect_batch", make_inspect_runner(engine))
+    mgr.register("backup", make_backup_runner(engine))
+    mgr.register("baseline", make_baseline_runner(engine))
+    return mgr
+
+
+# ── 本地操作（非任务，API/CLI 直接调） ────────────────────────────────────
+
+def op_gateways(engine) -> List[dict]:
+    return [{"display": d, "ip": ip} for d, ip in engine.detect_gateways()]
+
+
+def op_templates(engine, vendor: str = "") -> dict:
+    data = engine.load_templates() or {}
+    templates = data.get("templates", data)
+    if vendor:
+        out = {}
+        for name, t in templates.items():
+            cmds = (t.get("commands") or {}).get(vendor.lower())
+            if cmds:
+                out[name] = {"desc": t.get("desc", ""), "commands": {vendor.lower(): cmds}}
+        return out
+    return templates
+
+
+def _read_json(path: str, default):
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def _write_json(path: str, obj) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=2, ensure_ascii=False)
+
+
+def op_profiles_list(engine) -> List[dict]:
+    import netinspect_secrets as vault
+    items = _read_json(engine.profiles_file, [])
+    out = []
+    for p in items:
+        q = dict(p)
+        q["password"] = "******"                      # 红线：永不出明文/token
+        q["_kind"] = vault.protection_kind(str(p.get("password", "")))
+        out.append(q)
+    return out
+
+
+def op_profile_save(engine, profile: dict) -> dict:
+    import netinspect_secrets as vault
+    if not profile.get("name"):
+        raise ValueError("档案 name 必填")
+    items = _read_json(engine.profiles_file, [])
+    token = vault.protect(str(profile.get("password", "")))
+    entry = {"name": profile["name"], "host": profile.get("host", ""),
+             "port": int(profile.get("port", 22) or 22),
+             "user": profile.get("user", ""), "password": token,
+             "devtype": profile.get("devtype", "")}
+    for i, p in enumerate(items):
+        if p.get("name") == entry["name"]:
+            items[i] = entry
+            break
+    else:
+        items.append(entry)
+    _write_json(engine.profiles_file, items)
+    return {"saved": entry["name"], "kind": vault.protection_kind(token)}
+
+
+def op_profile_delete(engine, name: str) -> dict:
+    items = _read_json(engine.profiles_file, [])
+    left = [p for p in items if p.get("name") != name]
+    _write_json(engine.profiles_file, left)
+    return {"deleted": name, "removed": len(items) - len(left)}
+
+
+def op_presets_list(engine) -> List[dict]:
+    return _read_json(engine.presets_file, {"presets": []}).get("presets", [])
+
+
+def op_preset_save(engine, preset: dict) -> dict:
+    if not preset.get("name"):
+        raise ValueError("预设 name 必填")
+    data = _read_json(engine.presets_file, {"presets": []})
+    items = data.get("presets", [])
+    entry = {"name": preset["name"], "devtype": preset.get("devtype", ""),
+             "cmds": _normalize_commands(preset.get("cmds") or {})}
+    for i, p in enumerate(items):
+        if p.get("name") == entry["name"]:
+            items[i] = entry
+            break
+    else:
+        items.append(entry)
+    _write_json(engine.presets_file, {"presets": items})
+    return {"saved": entry["name"]}
+
+
+def op_preset_delete(engine, name: str) -> dict:
+    data = _read_json(engine.presets_file, {"presets": []})
+    items = [p for p in data.get("presets", []) if p.get("name") != name]
+    _write_json(engine.presets_file, {"presets": items})
+    return {"deleted": name}
+
+
+def op_reports(engine) -> List[dict]:
+    d = engine.report_dir
+    if not os.path.isdir(d):
+        return []
+    out = []
+    for name in os.listdir(d):
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            st = os.stat(p)
+            out.append({"name": name, "bytes": st.st_size,
+                        "mtime": st.st_mtime,
+                        "mtime_str": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))})
+    out.sort(key=lambda r: r["mtime"], reverse=True)
+    return out[:100]

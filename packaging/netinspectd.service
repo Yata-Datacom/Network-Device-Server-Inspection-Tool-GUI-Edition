@@ -1,0 +1,37 @@
+# netinspectd —— Network Inspection Studio 守护进程（Linux 服务化形态）
+#
+# 安装（假设部署在 /opt/netinspect，源码仓库 + venv）：
+#   sudo useradd -r -s /usr/sbin/nologin netinspect
+#   sudo cp -r /path/to/network_A /opt/netinspect && sudo chown -R netinspect:netinspect /opt/netinspect
+#   sudo /opt/netinspect/venv/bin/pip install -e "/opt/netinspect[service]"
+#   sudo apt-get install -y python3-tk        # 引擎模块 import tkinter 需要（无头无需 X）
+#   sudo cp packaging/netinspectd.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now netinspectd
+#
+# 数据文件（profiles.json / presets.json / backups / reports / baselines）落在
+# 仓库目录（v5/ 与仓库根，见 docs/LINUX_SERVICE.md §数据目录），需对该用户可写。
+
+[Unit]
+Description=Network Inspection Studio daemon (netinspectd)
+Documentation=file:/opt/netinspect/docs/LINUX_SERVICE.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=netinspect
+Group=netinspect
+WorkingDirectory=/opt/netinspect
+ExecStart=/opt/netinspect/venv/bin/netinspectd --host 127.0.0.1 --port 8377
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+# 安全加固（确认与数据目录写入兼容后再启用）：
+#NoNewPrivileges=true
+#ProtectSystem=full
+#ProtectHome=true
+#PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

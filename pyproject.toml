@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "network-inspection-tool"
-version = "6.4.0"
+version = "6.5.0"
 description = "SSH-based network inspection studio (Huawei/H3C/Ruijie/Cisco/Linux) with loop & hardware-health alerting"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -36,11 +36,15 @@ dependencies = [
 excel = ["openpyxl>=3.1"]        # 设备清单 xlsx
 yaml = ["PyYAML>=6"]             # rules.yaml（缺失时用内置默认规则表）
 dev = ["pytest>=8", "ruff>=0.6", "openpyxl>=3.1", "PyYAML>=6"]
+service = ["fastapi>=0.110", "uvicorn>=0.29", "httpx>=0.27"]  # Linux 服务化（netinspectd/CLI/Web）；httpx 供 TestClient
 
 [project.scripts]
 net-inspect = "net_inspect_v6:main"
+netinspectd = "netinspect_service.api:main"
+netinspect-cli = "netinspect_service.cli:main"
 
 [tool.setuptools]
+packages = ["netinspect_service"]
 py-modules = ["net_inspect", "net_inspect_gui", "net_inspect_v6", "netinspect_secrets",
               "netinspect_tests", "ring_rules", "ring_parsers", "ring_analyze", "ring_panel"]
 

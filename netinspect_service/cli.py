@@ -1,0 +1,372 @@
+"""netinspect_service.cli —— 命令行客户端（netinspect-cli）。
+
+两种模式：
+- **默认**：连 netinspectd 守护进程（``--url``，默认 ``http://127.0.0.1:8377``
+  或环境变量 ``NETINSPECTD_URL``）；
+- **``--local``**：进程内直接执行（无需守护进程，适合 cron / 首次上手）。
+
+安全红线（契约 §8）：口令只认 ``--password-env``（环境变量名），**不接受命令行
+明文口令**——明文参数会进 shell history 和 ps 输出。HTTP 模式下口令只走
+POST body；两种模式的对外视图都自动脱敏。
+
+用法示例::
+
+    netinspect-cli status
+    netinspect-cli gateways
+    netinspect-cli templates --vendor huawei
+    netinspect-cli profiles list
+    netinspect-cli profiles save --json '{"name":"核心A","host":"192.0.2.1","user":"admin","password":"…","devtype":"huawei"}'
+    netinspect-cli run connectivity --devices devices.txt --follow
+    netinspect-cli run batch --devices devices.txt --concurrency 5 --follow
+    netinspect-cli run single --host 192.0.2.1 --devtype huawei --user admin \\
+        --password-env DEV_PASS --commands "display version,display cpu-usage"
+    netinspect-cli run backup --devices devices.txt
+    netinspect-cli run baseline --devices devices.txt --save
+    netinspect-cli tasks / task t0001-ab12cd / cancel t0001-ab12cd
+    netinspect-cli reports
+    netinspect-cli --local run connectivity --devices devices.txt
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import quote
+
+DEFAULT_URL = os.environ.get("NETINSPECTD_URL", "http://127.0.0.1:8377")
+
+
+# ── HTTP 小客户端（仅标准库） ─────────────────────────────────────────────
+
+def _http(method: str, url: str, body=None, timeout: float = 20.0):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode("utf-8") or "{}")
+        except Exception:
+            return e.code, {"error": str(e)}
+    except OSError as e:
+        return 0, {"error": f"无法连接 {url}：{e}"}
+
+
+def _sse_follow(url: str, as_json: bool) -> None:
+    """订阅 SSE 进度流并打印事件（服务端在任务结束后关闭流）。"""
+    req = urllib.request.Request(url, headers={"Accept": "text/event-stream"})
+    with urllib.request.urlopen(req, timeout=None) as r:
+        for raw in r:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data: "):
+                continue
+            ev = json.loads(line[6:])
+            if as_json:
+                print(json.dumps(ev, ensure_ascii=False))
+            else:
+                ts = time.strftime("%H:%M:%S", time.localtime(ev.get("ts", 0)))
+                dev = f" {ev['device']}" if ev.get("device") else ""
+                print(f"[{ts}] {ev['kind']}{dev} {ev.get('state', '')} {ev.get('detail', '')}")
+
+
+# ── 参数辅助 ──────────────────────────────────────────────────────────────
+
+def _devices_param(value: str):
+    """--devices 既接文件路径，也接 JSON DeviceEntry 列表字符串。"""
+    if os.path.exists(value):
+        return {"path": value}
+    try:
+        parsed = json.loads(value)
+        if isinstance(parsed, list):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    raise SystemExit(f"--devices 需为存在的文件路径或 JSON 设备列表：{value}")
+
+
+def _password_from_env(args) -> str:
+    if not getattr(args, "password_env", None):
+        raise SystemExit("run single 需要 --password-env <环境变量名>（不接受命令行明文口令）")
+    value = os.environ.get(args.password_env)
+    if value is None:
+        raise SystemExit(f"环境变量 {args.password_env} 未设置")
+    return value
+
+
+_KIND_BY_CMD = {"connectivity": "connectivity", "batch": "inspect_batch",
+                "single": "inspect_single", "backup": "backup", "baseline": "baseline"}
+
+
+def _run_params(args) -> dict:
+    kind = _KIND_BY_CMD[args.run_cmd]
+    if kind == "inspect_single":
+        device = {"host": args.host, "devtype": args.devtype, "user": args.user,
+                  "password": _password_from_env(args)}
+        params: dict = {"devices": [device]}
+        if args.commands:
+            params["commands"] = [c.strip() for c in args.commands.split(",") if c.strip()]
+        return params
+    params = {"devices": _devices_param(args.devices)}
+    if kind == "connectivity":
+        params["smoke"] = not args.no_smoke
+    elif kind == "inspect_batch":
+        params["concurrency"] = args.concurrency
+    elif kind == "baseline":
+        params["save"] = bool(args.save)
+    return params
+
+
+# ── 子命令实现 ────────────────────────────────────────────────────────────
+
+def _cmd_status(args, url: str) -> int:
+    code, body = _http("GET", f"{url}/api/health")
+    if args.json:
+        print(json.dumps(body, ensure_ascii=False))
+    elif code == 200:
+        print(f"netinspectd v{body.get('version')} · 在线 {body.get('uptime')}s · "
+              f"任务 {body.get('task_count')} 个 · 能力: {', '.join(body.get('task_kinds', []))}")
+    else:
+        print(f"服务不可用（HTTP {code}）：{body.get('error') or body.get('detail', '')}", file=sys.stderr)
+    return 0 if code == 200 else 1
+
+
+def _cmd_simple(args, url: str, path: str) -> int:
+    code, body = _http("GET", f"{url}{path}")
+    if args.json:
+        print(json.dumps(body, ensure_ascii=False))
+    elif code == 200:
+        key = next(iter(body), None)
+        items = body.get(key, []) if isinstance(body, dict) else body
+        if not items:
+            print("（空）")
+        elif isinstance(items, list) and items and isinstance(items[0], dict):
+            for item in items:
+                print(json.dumps(item, ensure_ascii=False))
+        else:
+            print(items)
+    else:
+        print(f"HTTP {code}: {body.get('detail') or body.get('error', '')}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_post_json(args, url: str, path: str, body_obj) -> int:
+    code, body = _http("POST", f"{url}{path}", body=body_obj)
+    print(json.dumps(body, ensure_ascii=False) if args.json
+          else f"HTTP {code} {json.dumps(body, ensure_ascii=False)}")
+    return 0 if code == 200 else 1
+
+
+def _cmd_delete(args, url: str, path: str) -> int:
+    code, body = _http("DELETE", f"{url}{path}")
+    print(json.dumps(body, ensure_ascii=False) if args.json
+          else f"HTTP {code} {json.dumps(body, ensure_ascii=False)}")
+    return 0 if code == 200 else 1
+
+
+def _cmd_run(args, url: str, local) -> int:
+    params = _run_params(args)
+    kind = _KIND_BY_CMD[args.run_cmd]
+    if local:
+        from .tasks import build_manager
+        mgr = build_manager()
+        task = mgr.start(kind, params)
+        if not args.follow:
+            print(f"任务 {task.id} 已启动（本地模式，--follow 可等待完成）")
+            return 0
+        last = 0
+        while task.ended_at is None:
+            events = list(task.events)
+            for ev in events[last:]:
+                if args.json:
+                    print(json.dumps(ev.to_dict(), ensure_ascii=False))
+                else:
+                    ts = time.strftime("%H:%M:%S", time.localtime(ev.ts))
+                    dev = f" {ev.device}" if ev.device else ""
+                    print(f"[{ts}] {ev.kind}{dev} {ev.state} {ev.detail}")
+            last = len(events)
+            time.sleep(0.3)
+        if args.json:
+            print(json.dumps(task.public(recent=0), ensure_ascii=False))
+        else:
+            print(f"任务结束：{task.state}" + (f" · {task.error}" if task.error else ""))
+            _print_result_summary(task.result, args.json)
+        return 0 if task.state == "ok" else 1
+
+    code, body = _http("POST", f"{url}/api/tasks", body={"kind": kind, "params": params})
+    if code != 200:
+        print(f"启动失败 HTTP {code}: {body.get('detail') or body.get('error', '')}", file=sys.stderr)
+        return 1
+    task_id = body["task_id"]
+    print(f"任务 {task_id} 已启动")
+    if not args.follow:
+        return 0
+    try:
+        _sse_follow(f"{url}/api/tasks/{task_id}/events", args.json)
+    except (OSError, urllib.error.URLError) as exc:
+        print(f"进度流中断：{exc}", file=sys.stderr)
+    code, st = _http("GET", f"{url}/api/tasks/{task_id}")
+    if code == 200:
+        if args.json:
+            print(json.dumps(st, ensure_ascii=False))
+        else:
+            print(f"任务结束：{st.get('state')}" + (f" · {st.get('error')}" if st.get("error") else ""))
+            _print_result_summary(st.get("result"), args.json)
+        return 0 if st.get("state") == "ok" else 1
+    return 1
+
+
+def _print_result_summary(result, as_json: bool) -> None:
+    if not isinstance(result, dict) or as_json:
+        return
+    rows = result.get("rows")
+    if isinstance(rows, list) and rows:
+        print(f"\n{'IP/主机':<18}{'类型':<8}{'Ping':<8}{'TCP22':<7}{'SSH':<6}{'结果':<8}证据/错误")
+        for r in rows:
+            print(f"{r.get('host', ''):<18}{r.get('type', ''):<8}{r.get('ping', ''):<8}"
+                  f"{r.get('tcp', ''):<7}{r.get('ssh', ''):<6}{r.get('result', ''):<8}{r.get('detail', '')[:60]}")
+    elif isinstance(result.get("results"), list):
+        oks = sum(1 for r in result["results"] if r.get("status") == "OK")
+        warns = sum(1 for r in result["results"] if r.get("status") == "WARNING")
+        bads = len(result["results"]) - oks - warns
+        print(f"\n巡检汇总：OK {oks} · WARNING {warns} · 失败/不可达 {bads}")
+        for r in result["results"]:
+            if r.get("status") != "OK":
+                print(f"  - {r.get('host')} [{r.get('status')}] {r.get('error', '')[:80]}")
+    elif "saved" in result:
+        print(f"\n备份汇总：成功 {result['saved']} · 跳过 {result['skipped']} · 目录 {result.get('dir', '')}")
+
+
+def _cmd_tasks(args, url: str) -> int:
+    code, body = _http("GET", f"{url}/api/tasks")
+    if args.json:
+        print(json.dumps(body, ensure_ascii=False))
+    elif code == 200:
+        for t in body.get("tasks", []):
+            print(f"{t['id']}  {t['kind']:<16} {t['state']:<10} "
+                  f"进度 {t['progress']['done']}/{t['progress']['total']} {t['progress'].get('current', '')}")
+    else:
+        print(f"HTTP {code}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_task_detail(args, url: str, task_id: str) -> int:
+    code, body = _http("GET", f"{url}/api/tasks/{task_id}")
+    print(json.dumps(body, ensure_ascii=False, indent=2 if args.json else None))
+    return 0 if code == 200 else 1
+
+
+def _cmd_cancel(args, url: str, task_id: str) -> int:
+    code, body = _http("POST", f"{url}/api/tasks/{task_id}/cancel")
+    print(json.dumps(body, ensure_ascii=False) if args.json else f"已请求取消：{task_id}")
+    return 0 if code == 200 else 1
+
+
+# ── 解析器 ────────────────────────────────────────────────────────────────
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="netinspect-cli",
+                                description="Network Inspection Studio 命令行客户端")
+    p.add_argument("--url", default=DEFAULT_URL, help=f"守护进程地址（默认 {DEFAULT_URL}）")
+    p.add_argument("--local", action="store_true", help="进程内直接执行（不连守护进程）")
+    p.add_argument("--json", action="store_true", help="输出原始 JSON（脚本集成用）")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="服务健康/版本/能力")
+    sub.add_parser("gateways", help="本机默认网关")
+    tp = sub.add_parser("templates", help="内置巡检方案库")
+    tp.add_argument("--vendor", default="", help="按厂商过滤（huawei/h3c/cisco/ruijie/linux）")
+    sub.add_parser("reports", help="最近报告列表")
+    sub.add_parser("tasks", help="任务列表")
+
+    pr = sub.add_parser("profiles", help="连接档案")
+    pr.add_argument("action", choices=["list", "save", "delete"])
+    pr.add_argument("name", nargs="?", default="", help="delete 时的档案名")
+    pr.add_argument("--json-data", dest="json_data", default="", help="save 的档案 JSON")
+
+    ps = sub.add_parser("presets", help="命令预设")
+    ps.add_argument("action", choices=["list", "save", "delete"])
+    ps.add_argument("name", nargs="?", default="", help="delete 时的预设名")
+    ps.add_argument("--json-data", dest="json_data", default="", help="save 的预设 JSON")
+
+    tn = sub.add_parser("task", help="任务详情")
+    tn.add_argument("task_id")
+    cn = sub.add_parser("cancel", help="取消任务")
+    cn.add_argument("task_id")
+
+    run = sub.add_parser("run", help="启动任务")
+    run.add_argument("run_cmd", choices=sorted(_KIND_BY_CMD))
+    run.add_argument("--devices", default="", help="清单文件路径或 JSON 设备列表（single 除外）")
+    run.add_argument("--concurrency", type=int, default=3, help="批量并发（1~10，默认 3）")
+    run.add_argument("--no-smoke", action="store_true", help="连通性测试不跑冒烟命令")
+    run.add_argument("--save", action="store_true", help="基线检查后保存为新基线")
+    run.add_argument("--follow", action="store_true", help="等待并实时打印进度")
+    run.add_argument("--host", default="", help="single：目标 IP")
+    run.add_argument("--devtype", default="huawei", help="single：设备类型")
+    run.add_argument("--user", default="", help="single：用户名")
+    run.add_argument("--password-env", default="", help="single：口令所在环境变量名（禁止明文参数）")
+    run.add_argument("--commands", default="", help="single：逗号分隔命令集（覆盖默认）")
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    url = args.url.rstrip("/")
+
+    if args.cmd == "status":
+        return _cmd_status(args, url)
+    if args.cmd == "gateways":
+        return _cmd_simple(args, url, "/api/system/gateways")
+    if args.cmd == "templates":
+        path = "/api/templates" + (f"?vendor={args.vendor}" if args.vendor else "")
+        return _cmd_simple(args, url, path)
+    if args.cmd == "reports":
+        return _cmd_simple(args, url, "/api/reports")
+    if args.cmd == "tasks":
+        return _cmd_tasks(args, url)
+    if args.cmd == "task":
+        return _cmd_task_detail(args, url, args.task_id)
+    if args.cmd == "cancel":
+        return _cmd_cancel(args, url, args.task_id)
+    if args.cmd == "profiles":
+        if args.action == "list":
+            return _cmd_simple(args, url, "/api/profiles")
+        if args.action == "save":
+            try:
+                obj = json.loads(args.json_data)
+            except json.JSONDecodeError as exc:
+                print(f"--json-data 不是合法 JSON：{exc}", file=sys.stderr)
+                return 2
+            return _cmd_post_json(args, url, "/api/profiles", obj)
+        if not args.name:
+            print("delete 需要档案名：netinspect-cli profiles delete <名字>", file=sys.stderr)
+            return 2
+        return _cmd_delete(args, url, f"/api/profiles/{quote(args.name)}")
+    if args.cmd == "presets":
+        if args.action == "list":
+            return _cmd_simple(args, url, "/api/presets")
+        if args.action == "save":
+            try:
+                obj = json.loads(args.json_data)
+            except json.JSONDecodeError as exc:
+                print(f"--json-data 不是合法 JSON：{exc}", file=sys.stderr)
+                return 2
+            return _cmd_post_json(args, url, "/api/presets", obj)
+        if not args.name:
+            print("delete 需要预设名：netinspect-cli presets delete <名字>", file=sys.stderr)
+            return 2
+        return _cmd_delete(args, url, f"/api/presets/{quote(args.name)}")
+    if args.cmd == "run":
+        return _cmd_run(args, url, args.local)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

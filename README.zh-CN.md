@@ -41,6 +41,7 @@
 - [User guide (English)](docs/USER_GUIDE.md)
 - [CHANGELOG](CHANGELOG.md)
 - [前后端接口契约](docs/INTERFACE_CONTRACT.md) — 前端设计/集成必读（数据模型、能力清单、任务语义、安全红线）
+- [Linux 服务化架构](docs/LINUX_SERVICE.md) — netinspectd 守护进程 / CLI / Web 控制台（仅 Linux 部署）
 
 ---
 

@@ -5,6 +5,40 @@
 
 > 3.x 及更早版本早于本 CHANGELOG 建立，详见 git 提交历史与 Releases 页。
 
+## [6.5.0] - 2026-12-27
+
+### Added
+
+- **Linux 服务化形态（netinspectd）**：架构决策——Linux 用常驻服务（daemon）+
+  三种客户端（CLI / Web 控制台 / 现有 Tkinter GUI 独立运行）；**Windows 保持
+  单 exe，不加载服务包**。详见 `docs/LINUX_SERVICE.md`。
+  - `netinspect_service/` 服务包：`engine.py` 无头引擎适配器（经核实 v5 引擎
+    关键方法对 self 依赖极小，SSH 壳执行/关分页/提示符识别/通道释放/老设备
+    算法降级/异常检测**全部复用、零业务逻辑复制**）；`tasks.py` 任务管理器
+    （启动/取消/进度事件/脱敏视图）；`api.py` FastAPI 端点（任务 + SSE 进度流
+    + 档案/预设/模板/报告/网关）；`cli.py` 命令行客户端（`--url` 连守护进程或
+    `--local` 进程内执行，口令只认 `--password-env`）；`static/index.html`
+    占位 Web 控制台（正式界面按接口契约另行设计）。
+  - P0 能力落地：连通性测试 / 单机巡检 / 批量巡检 / 配置备份 / 配置基线；
+    P1 规划：流量测试 / 安全核查 / 主动探测 / 环路在线采样 / 报告导出 / 鉴权。
+  - `packaging/netinspectd.service` systemd 单元示例。
+  - pyproject：新增 `service` extra（fastapi/uvicorn/httpx，仅 Linux 部署需要）、
+    入口点 `netinspectd` / `netinspect-cli`；CI 两平台安装 `.[dev,service]`。
+  - 测试：`tests/test_service.py` —— 任务管理器生命周期/取消、三运行器
+    （FakeEngine 编排，不碰真实网络）、profiles 明文不落盘红线、CLI 解析、
+    API 冒烟（无 fastapi 环境自动跳过）。
+
+### Fixed
+
+- `netinspect_service/api.py` 移除 `from __future__ import annotations`：注解被延迟成
+  字符串后，FastAPI 无法解析函数内定义的请求体模型，把请求体误判为 query 参数，
+  导致 `POST /api/tasks`、`POST /api/profiles` 等**全部返回 422**（仅 `.[service]`
+  环境可见，Windows 无 fastapi 时被跳过）。
+
+### Changed
+
+- 版本升至 6.5.0；打包产物名 `Network Inspection Studio 6.5`。
+
 ## [6.4.0] - 2026-12-27
 
 ### Added
