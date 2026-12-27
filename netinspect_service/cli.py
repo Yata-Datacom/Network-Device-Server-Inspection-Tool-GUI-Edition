@@ -28,6 +28,9 @@ token 只放进 Authorization 请求头，不进 URL/日志/错误输出）。
     netinspect-cli reports
     netinspect-cli traffic-send --protocol tcp --target 192.0.2.1 --port 80,443 --duration 10
     netinspect-cli traffic-recv --port 8080 --duration 30
+    netinspect-cli probe icmp --target 192.0.2.1                 # 主动探测（kind=probe）
+    netinspect-cli probe dns --dns-server 192.0.2.53 --domain www.baidu.com
+    netinspect-cli probe dhcp / probe arp --ip 192.0.2.1 / probe vlan --target 192.0.2.2
     netinspect-cli security --devices devices.txt              # 安全核查（只读）
     netinspect-cli security --host 192.0.2.1 --user admin --password-env DEV_PASS
     netinspect-cli reports
@@ -424,6 +427,121 @@ def _print_traffic_summary(result) -> None:
         print(f"说明：{result.get('note', '')}")
 
 
+def _probe_params(args) -> dict:
+    """probe 子命令 → probe 任务 params（服务端再校验，越界/缺失 → failed）。"""
+    params = {"type": args.probe_type}
+    if args.probe_type in ("icmp", "vlan"):
+        if not args.target:
+            raise SystemExit(f"probe {args.probe_type} 需要 --target <IP 或域名>")
+        params["target"] = args.target
+        params["count"] = args.count
+        params["timeout"] = args.timeout
+    elif args.probe_type == "arp":
+        if not args.ip:
+            raise SystemExit("probe arp 需要 --ip <目标 IP>")
+        params["ip"] = args.ip
+        params["repeat"] = args.repeat
+        params["timeout"] = args.timeout
+    elif args.probe_type == "dns":
+        if not args.dns_server:
+            raise SystemExit("probe dns 需要 --dns-server <DNS 服务器 IPv4>")
+        params["dns_server"] = args.dns_server
+        params["domain"] = args.domain
+        if args.expected_ip:
+            params["expected_ip"] = args.expected_ip
+        params["timeout"] = args.timeout
+    else:  # dhcp
+        params["timeout"] = args.timeout
+    return params
+
+
+def _cmd_probe(args, url: str, local) -> int:
+    """提交 probe 任务，轮询到结束并打印结论 + 结构化数据 + evidence。"""
+    params = _probe_params(args)
+    if local:
+        from .tasks import build_manager
+        mgr = build_manager()
+        task = mgr.start("probe", params)
+        print(f"任务 {task.id} 已启动（本地模式）")
+        while task.ended_at is None:
+            time.sleep(0.3)
+        if args.json:
+            print(json.dumps(task.public(recent=0), ensure_ascii=False))
+        else:
+            print(f"任务结束：{task.state}" + (f" · {task.error}" if task.error else ""))
+            _print_probe_summary(task.result)
+        return 0 if task.state == "ok" else 1
+
+    code, body = _http("POST", f"{url}/api/tasks",
+                       body={"kind": "probe", "params": params}, token=args.token)
+    if code != 200:
+        print(f"启动失败 HTTP {code}: {body.get('detail') or body.get('error', '')}",
+              file=sys.stderr)
+        return 1
+    task_id = body["task_id"]
+    print(f"任务 {task_id} 已启动")
+    while True:
+        code, st = _http("GET", f"{url}/api/tasks/{task_id}", token=args.token)
+        if code != 200:
+            print(f"查询任务失败 HTTP {code}: {st.get('detail') or st.get('error', '')}",
+                  file=sys.stderr)
+            return 1
+        if st.get("ended_at") is not None:
+            break
+        time.sleep(0.5)
+    if args.json:
+        print(json.dumps(st, ensure_ascii=False))
+    else:
+        print(f"任务结束：{st.get('state')}" + (f" · {st.get('error')}" if st.get("error") else ""))
+        _print_probe_summary(st.get("result"))
+    return 0 if st.get("state") == "ok" else 1
+
+
+_PROBE_MARK = {"ok": "✅", "warn": "⚠️", "fail": "❌", "na": "➖"}
+
+
+def _print_probe_summary(result) -> None:
+    """主动探测结果：状态标记 + 结论 + 按类型结构化字段 + evidence 文本行。"""
+    if not isinstance(result, dict) or "type" not in result:
+        return
+    mark = _PROBE_MARK.get(result.get("status"), "❓")
+    print(f"\n{mark} 探测 {result.get('type')} · 状态 {result.get('status')} · "
+          f"耗时 {result.get('duration_ms')} ms")
+    print(f"结论：{result.get('summary', '')}")
+    data = result.get("data") or {}
+    ptype = result.get("type")
+    if ptype in ("icmp", "vlan"):
+        rtts = data.get("rtts_ms") or []
+        rtts_txt = " / ".join(f"{r}ms" for r in rtts) if rtts else "（无时延样本）"
+        avg = data.get("avg_rtt_ms")
+        print(f"目标 {data.get('target', '')} · 发包 {data.get('count')} · "
+              f"时延: {rtts_txt}" + (f" · 平均 {avg} ms" if avg is not None else ""))
+    elif ptype == "dns":
+        answers = data.get("answers") or []
+        print(f"DNS {data.get('dns_server', '')} 查询 {data.get('domain', '')}"
+              + (f"（预期 {data['expected_ip']}）" if data.get("expected_ip") else "")
+              + f" · A 记录: {', '.join(answers) if answers else '（无）'}"
+              + (f" · rtt {data.get('rtt_ms')} ms" if data.get("rtt_ms") is not None else ""))
+    elif ptype == "dhcp":
+        servers = data.get("servers") or []
+        if servers:
+            for s in servers:
+                extra = " ".join(f"{k}={s[k]}" for k in ("router", "dns", "subnet")
+                                 if s.get(k))
+                print(f"DHCP 服务器 {s.get('ip', '?')} → 分配 {s.get('yiaddr', '?')}"
+                      f"（{s.get('rtt', '?')} ms）" + (f" · {extra}" if extra else ""))
+        else:
+            print("DHCP：无服务器应答")
+    elif ptype == "arp":
+        macs = data.get("macs") or []
+        print(f"目标 {data.get('ip', '')} · 采样 MAC: "
+              f"{', '.join(macs) if macs else '（无）'}")
+    if data.get("err"):
+        print(f"错误：{data['err']}")
+    for ev in result.get("evidence") or []:
+        print(f"  · {ev}")
+
+
 def _print_result_summary(result, as_json: bool) -> None:
     if not isinstance(result, dict) or as_json:
         return
@@ -578,6 +696,24 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--port", type=int, required=True, help="监听端口（1~65535）")
     tr.add_argument("--duration", type=int, required=True, help="监听时长秒（1~60）")
 
+    pb = sub.add_parser("probe", help="主动探测（kind=probe；icmp/dns/dhcp/arp/vlan）")
+    pb.add_argument("probe_type", choices=["icmp", "dns", "dhcp", "arp", "vlan"],
+                    help="探测类型（大小写不敏感由服务端归一）")
+    pb.add_argument("--target", default="", help="icmp/vlan：目标 IP 或域名")
+    pb.add_argument("--ip", default="", help="arp：目标 IP")
+    pb.add_argument("--count", type=int, default=4,
+                    help="icmp/vlan：发包个数（1~20，默认 4）")
+    pb.add_argument("--timeout", type=float, default=None,
+                    help="超时秒（icmp/vlan/arp 默认 2.0、dns 默认 5.0、"
+                         "dhcp 默认 6.0；缺省用服务端默认值）")
+    pb.add_argument("--repeat", type=int, default=3,
+                    help="arp：采样轮数（1~10，默认 3）")
+    pb.add_argument("--dns-server", dest="dns_server", default="",
+                    help="dns：DNS 服务器 IPv4（必填）")
+    pb.add_argument("--domain", default="www.baidu.com", help="dns：查询域名（默认 www.baidu.com）")
+    pb.add_argument("--expected-ip", dest="expected_ip", default="",
+                    help="dns：预期解析 IP（可选，用于发现重定向/劫持）")
+
     sec = sub.add_parser("security", help="安全核查（kind=security_check；只读不推配置）")
     sec.add_argument("--devices", default="",
                      help="设备清单文件路径或 JSON 设备列表（与 --host 二选一）")
@@ -661,6 +797,8 @@ def main(argv=None) -> int:
         return _cmd_run(args, url, args.local)
     if args.cmd in ("traffic-send", "traffic-recv"):
         return _cmd_traffic(args, url, args.local)
+    if args.cmd == "probe":
+        return _cmd_probe(args, url, args.local)
     if args.cmd == "security":
         return _cmd_security(args, url, args.local)
     return 2

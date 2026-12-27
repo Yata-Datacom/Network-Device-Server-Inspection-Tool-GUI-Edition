@@ -74,6 +74,28 @@
     增补 9 个用例（正常路径 fail/ok/na、只读白名单、linux 跳过、失败不中断、
     取消保留部分、items 子集/未知项、CLI 解析）。占位 Web 控制台安全核查卡片
     因改动量超本轮约定（>30 行）暂缺，后续补。
+  - **P1 第五项 主动探测落地（netinspectd）**：新增任务类型 `probe`（不新增
+    HTTP 路由，复用 `POST /api/tasks`，kind=`probe`；token 鉴权与 SSE 进度/
+    取消端点自动覆盖）：单次探测（一次任务一次探测，不循环设备），类型
+    `icmp` / `dns` / `dhcp` / `arp` / `vlan`（大小写不敏感），探测逻辑 100%
+    透传 v5 `icmp_ping`/`dns_probe`/`dhcp_probe`/`arp_probe`/`vlan_probe`
+    （经 `engine.py` 懒加载），**零复制探测实现**；统一输出形状
+    `{"type", "status"(ok/warn/fail/na), "summary"(一句中文结论), "data",
+    "evidence", "duration_ms"}`（icmp/vlan 可达→ok 否则 fail、dns 用 v5
+    status、dhcp 按应答服务器个数 0/1/>1→fail/ok/warn、arp 用 v5 status）；
+    参数校验（type/target/count/timeout/repeat/dns_server 等）统一
+    `ValueError` → `failed` + 中文错误，不静默截断；权限/平台降级——
+    dhcp/dns 等探测在 Linux 非 root（raw socket/广播 `PermissionError`）或
+    Windows 非管理员 → `failed` + 中文提示「需要 root 或 CAP_NET_RAW /
+    以管理员身份运行」，daemon 不崩不挂起；取消（✂）在阻塞探测调用前后
+    检查 `stop_event`，取消后 `cancelled`、阶段事件保留（dhcp_probe 单次
+    最长 30s 无法中途打断，仅调用前检查，docs 已注明）；CLI 新增 `probe`
+    子命令（`probe icmp --target ...` 等，输出结论 + 结构化数据 + evidence，
+    支持 `--local`/`--json`）；`docs/LINUX_SERVICE.md` §3/§4（新增 §4.4）/§6/§7
+    同步更新，`tests/test_service.py` 增补 7 个用例（假引擎注入不真发网络包：
+    5 种 type 正常路径、dhcp 服务器个数状态、参数校验 21 项、PermissionError
+    权限降级、阻塞中取消、启动前取消、CLI 解析）。占位 Web 控制台探测卡片
+    本轮跳过（改动量约定），后续补；探测的「定时」不做（P2）。
   - `packaging/netinspectd.service` systemd 单元示例。
   - pyproject：新增 `service` extra（fastapi/uvicorn/httpx，仅 Linux 部署需要）、
     入口点 `netinspectd` / `netinspect-cli`；CI 两平台安装 `.[dev,service]`。

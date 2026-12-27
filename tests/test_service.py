@@ -1694,3 +1694,263 @@ def test_cli_parser_security():
          "--user", "admin", "--password-env", "DEV_PASS"])
     assert args.host == "192.0.2.1" and args.devtype == "cisco"
     assert args.user == "admin" and args.password_env == "DEV_PASS"
+
+
+# ── 11. 主动探测（probe，P1 第五项；契约 §4 #11） ───────────────────────────
+# 假引擎注入（FakeProbeEngine），不真发网络包；验证 5 种 type 的正常路径、
+# 参数校验中文错误、权限降级、取消路径。probe 用例全程不写文件，故数据目录
+# 用固定相对路径而非 tmp_path fixture（Windows 受限沙箱环境下 tmp_path 建
+# 目录会被拒，见 CHANGELOG 6.5.0 验证记录；正常环境两者等价）。
+
+_PROBE_DATA_DIR = "."
+
+
+class FakeProbeEngine(FakeEngine):
+    """主动探测测试引擎：五个探测函数返回可配置结果、记录调用参数；
+    probe_sleep 模拟阻塞探测耗时（取消测试用）；probe_raises 模拟异常
+    （PermissionError 权限测试用）。"""
+
+    def __init__(self, *args, icmp_result=(True, [1.0, 2.0], None),
+                 dns_result=("ok", ["93.184.216.34"], 12.3, None),
+                 dhcp_result=([{"ip": "192.0.2.1", "yiaddr": "192.0.2.100",
+                                "rtt": 5.0}], None),
+                 arp_result=(["a4:bb:cc:dd:ee:ff"], "ok", None),
+                 vlan_result=(True, [2.0, 2.5], None),
+                 probe_sleep=0.0, probe_raises=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.icmp_result = icmp_result
+        self.dns_result = dns_result
+        self.dhcp_result = dhcp_result
+        self.arp_result = arp_result
+        self.vlan_result = vlan_result
+        self.probe_sleep = probe_sleep
+        self.probe_raises = probe_raises
+        self.calls = []
+
+    def _before(self, call):
+        self.calls.append(call)
+        if self.probe_sleep:
+            time.sleep(self.probe_sleep)
+        if self.probe_raises is not None:
+            raise self.probe_raises
+
+    def icmp_ping(self, host, count=4, timeout=2.0):
+        self._before(("icmp_ping", host, count, timeout))
+        return self.icmp_result
+
+    def dns_probe(self, dns_server, domain="www.baidu.com",
+                  expected_ip="", timeout=5.0):
+        self._before(("dns_probe", dns_server, domain, expected_ip, timeout))
+        return self.dns_result
+
+    def dhcp_probe(self, timeout=6.0):
+        self._before(("dhcp_probe", timeout))
+        return self.dhcp_result
+
+    def arp_probe(self, ip, repeat=3, timeout=2.0):
+        self._before(("arp_probe", ip, repeat, timeout))
+        return self.arp_result
+
+    def vlan_probe(self, target, count=4, timeout=2.0):
+        self._before(("vlan_probe", target, count, timeout))
+        return self.vlan_result
+
+
+def _probe_shape_asserts(result):
+    """统一输出形状：type/status/summary/data/evidence/duration_ms。"""
+    assert set(result) == {"type", "status", "summary", "data",
+                           "evidence", "duration_ms"}
+    assert result["status"] in ("ok", "warn", "fail", "na")
+    assert isinstance(result["summary"], str) and result["summary"]
+    assert isinstance(result["data"], dict)
+    assert isinstance(result["evidence"], list)
+    assert result["duration_ms"] >= 0
+
+
+def test_probe_five_types_normal_paths():
+    """5 种 type 正常路径：status/summary/data 形状符合统一表。"""
+    eng = FakeProbeEngine(_PROBE_DATA_DIR)
+    mgr = build_manager(eng)
+
+    # icmp：可达 → ok；data 含 rtts_ms/avg_rtt_ms
+    done = _wait_task(mgr, mgr.start("probe", {"type": "icmp",
+                                               "target": "192.0.2.1"}).id)
+    assert done.state == "ok"
+    r = done.result
+    _probe_shape_asserts(r)
+    assert r["type"] == "icmp" and r["status"] == "ok"
+    assert "ICMP 可达" in r["summary"] and "平均 1.5 ms" in r["summary"]
+    assert r["data"]["rtts_ms"] == [1.0, 2.0] and r["data"]["avg_rtt_ms"] == 1.5
+    assert r["data"]["err"] is None
+    assert len(r["evidence"]) == 2                       # 每包一行时延证据
+    assert eng.calls[-1] == ("icmp_ping", "192.0.2.1", 4, 2.0)   # 默认参数
+    # 开始/结束事件：running → ok（detail=summary）
+    states = [(e.kind, e.state) for e in done.events if e.kind == "task"]
+    assert states[0] == ("task", "running") and states[-1] == ("task", "ok")
+    assert done.events[-2].detail == r["summary"]
+
+    # vlan：不可达 → fail（rtts 空 → avg None）
+    eng2 = FakeProbeEngine(_PROBE_DATA_DIR, vlan_result=(False, [], None))
+    done = _wait_task(mgr2 := build_manager(eng2), mgr2.start(
+        "probe", {"type": "VLAN", "target": "192.0.2.2",
+                  "count": 2, "timeout": 1.0}).id)
+    r = done.result
+    _probe_shape_asserts(r)
+    assert r["type"] == "vlan" and r["status"] == "fail"
+    assert "VLAN 不可达" in r["summary"]
+    assert r["data"]["rtts_ms"] == [] and r["data"]["avg_rtt_ms"] is None
+    assert eng2.calls[-1][1:] == ("192.0.2.2", 2, 1.0)  # 大小写不敏感 + 透传参数
+
+    # dns：直接用 v5 status（ok）；data 含 answers/rtt_ms/err
+    done = _wait_task(mgr, mgr.start("probe", {
+        "type": "dns", "dns_server": "192.0.2.53",
+        "domain": "example.com", "expected_ip": "93.184.216.34"}).id)
+    r = done.result
+    _probe_shape_asserts(r)
+    assert r["type"] == "dns" and r["status"] == "ok"
+    assert r["data"]["answers"] == ["93.184.216.34"]
+    assert r["data"]["rtt_ms"] == 12.3 and r["data"]["err"] is None
+    assert eng.calls[-1][1:] == ("192.0.2.53", "example.com",
+                                 "93.184.216.34", 5.0)   # dns timeout 默认 5.0
+
+    # arp：直接用 v5 status（ok）；data 含 macs/err
+    done = _wait_task(mgr, mgr.start("probe", {"type": "arp",
+                                               "ip": "192.0.2.1",
+                                               "repeat": 2}).id)
+    r = done.result
+    _probe_shape_asserts(r)
+    assert r["type"] == "arp" and r["status"] == "ok"
+    assert r["data"]["macs"] == ["a4:bb:cc:dd:ee:ff"] and r["data"]["err"] is None
+    assert eng.calls[-1][1:] == ("192.0.2.1", 2, 2.0)
+
+    # dhcp：1 台应答 → ok；data 含 servers
+    done = _wait_task(mgr, mgr.start("probe", {"type": "dhcp"}).id)
+    r = done.result
+    _probe_shape_asserts(r)
+    assert r["type"] == "dhcp" and r["status"] == "ok"
+    assert len(r["data"]["servers"]) == 1
+    assert "仅 1 台" in r["summary"]
+
+
+def test_probe_dhcp_server_count_status():
+    """dhcp 服务器个数 → 状态：0 → fail、1 → ok、>1 → warn；err → fail。"""
+    for servers, err, want in [([], None, "fail"),
+                               ([{"ip": "10.0.0.1", "yiaddr": "10.0.0.9",
+                                  "rtt": 3.0}], None, "ok"),
+                               ([{"ip": "10.0.0.1", "yiaddr": "10.0.0.9", "rtt": 3.0},
+                                 {"ip": "10.0.0.2", "yiaddr": "10.0.0.9", "rtt": 4.0}],
+                                None, "warn"),
+                               ([], "无法绑定 UDP 68（系统 DHCP 客户端占用？）", "fail")]:
+        eng = FakeProbeEngine(_PROBE_DATA_DIR, dhcp_result=(servers, err))
+        done = _wait_task(mgr := build_manager(eng),
+                          mgr.start("probe", {"type": "dhcp"}).id)
+        assert done.state == "ok"                        # 任务跑完 = ok
+        r = done.result
+        _probe_shape_asserts(r)
+        assert r["status"] == want, (servers, err)
+        if err:
+            assert "占用" in r["summary"] and err in r["evidence"]
+
+
+def test_probe_param_validation_failed_tasks():
+    """未知 type / 缺必填 / 越界 count、timeout、repeat → failed + 中文错误。"""
+    eng = FakeProbeEngine(_PROBE_DATA_DIR)
+    mgr = build_manager(eng)
+    cases = [
+        ({}, "type 必填"),
+        ({"type": "smtp", "target": "192.0.2.1"}, "探测类型非法"),
+        ({"type": ""}, "type 必填"),
+        ({"type": "icmp"}, "target 必填"),
+        ({"type": "icmp", "target": "  "}, "target 必填"),
+        ({"type": "icmp", "target": "192.0.2.1", "count": 0}, "count 必须在 1..20"),
+        ({"type": "icmp", "target": "192.0.2.1", "count": 21}, "count 必须在 1..20"),
+        ({"type": "icmp", "target": "192.0.2.1", "count": "abc"}, "count 必须是整数"),
+        ({"type": "icmp", "target": "192.0.2.1", "timeout": 0.1}, "timeout 必须在 0.2..10.0"),
+        ({"type": "icmp", "target": "192.0.2.1", "timeout": 10.5}, "timeout 必须在 0.2..10.0"),
+        ({"type": "icmp", "target": "192.0.2.1", "timeout": "abc"}, "timeout 必须是数字"),
+        ({"type": "vlan", "target": "192.0.2.1", "count": 99}, "count 必须在 1..20"),
+        ({"type": "dns"}, "dns_server 必填"),
+        ({"type": "dns", "dns_server": "not-an-ip"}, "合法 IPv4"),
+        ({"type": "dns", "dns_server": "192.0.2.53", "timeout": 0.05}, "timeout 必须在 0.2..30.0"),
+        ({"type": "dhcp", "timeout": 0.5}, "timeout 必须在 1.0..30.0"),
+        ({"type": "dhcp", "timeout": 31}, "timeout 必须在 1.0..30.0"),
+        ({"type": "arp"}, "ip 必填"),
+        ({"type": "arp", "ip": "192.0.2.1", "repeat": 0}, "repeat 必须在 1..10"),
+        ({"type": "arp", "ip": "192.0.2.1", "repeat": 11}, "repeat 必须在 1..10"),
+        ({"type": "arp", "ip": "192.0.2.1", "timeout": 0.1}, "timeout 必须在 0.2..10.0"),
+    ]
+    for params, needle in cases:
+        done = _wait_task(mgr, mgr.start("probe", params).id)
+        assert done.state == "failed", (params, done.state)
+        assert needle in (done.error or ""), (params, done.error)
+        assert "Traceback" not in (done.error or "")
+    assert eng.calls == []                              # 校验失败不触发任何探测
+
+
+def test_probe_permission_error_failed_task():
+    """假引擎抛 PermissionError（Linux 非 root raw socket / Windows 广播被拒）
+    → failed + 中文权限提示（root/CAP_NET_RAW/管理员），daemon 不崩。"""
+    for ptype, params in [("icmp", {"type": "icmp", "target": "192.0.2.1"}),
+                          ("dns", {"type": "dns", "dns_server": "192.0.2.53"}),
+                          ("dhcp", {"type": "dhcp"})]:
+        eng = FakeProbeEngine(_PROBE_DATA_DIR, probe_raises=PermissionError(13, "Permission denied"))
+        mgr = build_manager(eng)
+        done = _wait_task(mgr, mgr.start("probe", params).id)
+        assert done.state == "failed", ptype
+        err = done.error or ""
+        assert "权限" in err, ptype
+        assert "root" in err and "CAP_NET_RAW" in err, ptype
+        assert "管理员" in err, ptype
+        assert "Traceback" not in err
+        # daemon 存活：参数校验任务照常得到 failed（非崩溃）
+        other = _wait_task(mgr, mgr.start("probe", {}).id)
+        assert other.state == "failed" and "type 必填" in other.error
+
+
+def test_probe_cancel_during_blocking_probe():
+    """取消路径：阻塞探测（模拟多包 ping）期间 cancel → 任务 cancelled、
+    阶段事件（running）保留；取消在调用返回后生效，结果不丢。"""
+    eng = FakeProbeEngine(_PROBE_DATA_DIR, probe_sleep=1.0)
+    mgr = build_manager(eng)
+    task = mgr.start("probe", {"type": "icmp", "target": "192.0.2.1"})
+    deadline = time.time() + 5
+    while time.time() < deadline and mgr.get(task.id).state != "running":
+        time.sleep(0.05)
+    mgr.cancel(task.id)
+    done = _wait_task(mgr, task.id, timeout=10)
+    assert done.state == "cancelled"
+    assert any(e.kind == "task" and e.state == "running" for e in done.events)
+    assert any(e.kind == "task" and e.state == "cancelled" for e in done.events)
+    assert done.result and done.result["type"] == "icmp"   # 已完成探测结果保留
+
+
+def test_probe_cancel_before_start_not_executed():
+    """stop_event 先置位（启动前取消）→ 不执行探测、状态 na/cancelled。"""
+    eng = FakeProbeEngine(_PROBE_DATA_DIR)
+    task = TaskState(id="t-probe-pre", kind="probe",
+                     params={"type": "icmp", "target": "192.0.2.1"})
+    task.stop_event.set()
+    from netinspect_service.tasks import make_probe_runner
+    runner = make_probe_runner(eng)
+    result = runner(task, task.params, lambda *a, **k: None)
+    assert result["status"] == "na"
+    assert "未执行" in result["summary"]
+    assert eng.calls == []                             # 未触发真实探测
+
+
+def test_cli_parser_probe():
+    args = build_parser().parse_args(
+        ["probe", "icmp", "--target", "192.0.2.1", "--count", "2",
+         "--timeout", "1.5"])
+    assert args.cmd == "probe" and args.probe_type == "icmp"
+    assert args.target == "192.0.2.1" and args.count == 2 and args.timeout == 1.5
+    args = build_parser().parse_args(
+        ["probe", "dns", "--dns-server", "192.0.2.53", "--domain", "example.com",
+         "--expected-ip", "93.184.216.34"])
+    assert args.probe_type == "dns" and args.dns_server == "192.0.2.53"
+    assert args.domain == "example.com" and args.expected_ip == "93.184.216.34"
+    args = build_parser().parse_args(["probe", "arp", "--ip", "192.0.2.1",
+                                      "--repeat", "5"])
+    assert args.probe_type == "arp" and args.ip == "192.0.2.1" and args.repeat == 5
+    args = build_parser().parse_args(["probe", "dhcp"])
+    assert args.probe_type == "dhcp" and args.timeout is None

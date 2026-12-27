@@ -90,6 +90,24 @@ class HeadlessEngine:
     def icmp_ping(self, host, count=4, timeout=2.0):
         return self.base.icmp_ping(host, count=count, timeout=timeout)
 
+    # ── 主动探测透传（契约 §4 #11；逻辑 100% 在 v5，此处仅懒加载转发） ──
+    # 返回元组契约（v5 原样）：icmp/vlan (reachable, rtts, err) 三元组、
+    # dns (status, answers, rtt, err) 四元组、dhcp (servers, err) 二元组、
+    # arp (macs, status, err) 三元组。
+    def dns_probe(self, dns_server, domain="www.baidu.com",
+                  expected_ip="", timeout=5.0):
+        return self.base.dns_probe(dns_server, domain=domain,
+                                   expected_ip=expected_ip, timeout=timeout)
+
+    def dhcp_probe(self, timeout=6.0):
+        return self.base.dhcp_probe(timeout=timeout)
+
+    def arp_probe(self, ip, repeat=3, timeout=2.0):
+        return self.base.arp_probe(ip, repeat=repeat, timeout=timeout)
+
+    def vlan_probe(self, target, count=4, timeout=2.0):
+        return self.base.vlan_probe(target, count=count, timeout=timeout)
+
     def tcp_check(self, host, port=22, timeout=2.5):
         import netinspect_tests as nt
         return nt.tcp_check(host, port=port, timeout=timeout)

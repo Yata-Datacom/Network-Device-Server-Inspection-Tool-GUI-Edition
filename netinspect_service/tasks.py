@@ -826,6 +826,222 @@ def make_security_check_runner(engine):
     return run
 
 
+# ── 运行器：主动探测（P1 第五项；契约 §4 #11） ─────────────────────────────
+# 单次探测（一次任务一次探测，不循环设备）：icmp/dns/dhcp/arp/vlan 全部透传
+# v5 模块级函数（经 engine.py 懒加载），服务层零复制探测逻辑。
+# 统一输出形状：{"type", "status", "summary", "data", "evidence", "duration_ms"}。
+
+_PROBE_TYPES = ("icmp", "dns", "dhcp", "arp", "vlan")
+
+# 权限/平台错误 → 中文提示（Linux raw socket 需 root/CAP_NET_RAW；
+# Windows 广播/特权操作需管理员）。PermissionError 一律转 failed + 此提示。
+_PROBE_PERM_HINT = ("探测权限不足（raw socket/广播发送被拒绝）：Linux 需要 root "
+                    "或 CAP_NET_RAW 权限；Windows 需要以管理员身份运行")
+
+
+def _probe_type(raw) -> str:
+    """type 校验（必填，大小写不敏感）；其它值抛 ValueError（中文，→ failed）。"""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("type 必填（icmp / dns / dhcp / arp / vlan）")
+    key = raw.strip().lower()
+    if key not in _PROBE_TYPES:
+        raise ValueError(f"探测类型非法: {raw}（支持: icmp / dns / dhcp / arp / vlan）")
+    return key
+
+
+def _probe_str(raw, name: str) -> str:
+    """必填非空字符串参数；其它类型/空串抛 ValueError。"""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{name} 必填")
+    return raw.strip()
+
+
+def _probe_float(value, name: str, lo: float, hi: float,
+                 required: bool = True, default: Optional[float] = None) -> float:
+    """浮点参数校验（严格：bool/非数字都视为参数错误，不静默截断）。"""
+    if value is None:
+        if required:
+            raise ValueError(f"{name} 必填")
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"{name} 必须是数字: {value}")
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} 必须是数字: {value}") from None
+    if not lo <= v <= hi:
+        raise ValueError(f"{name} 必须在 {lo}..{hi} 范围内: {value}")
+    return v
+
+
+def _probe_ipv4(raw, name: str) -> str:
+    """必填 IPv4 校验（inet_pton，拒绝域名/非法格式）。"""
+    v = _probe_str(raw, name)
+    try:
+        socket.inet_pton(socket.AF_INET, v)
+    except OSError:
+        raise ValueError(f"{name} 必须是合法 IPv4 地址: {raw}") from None
+    return v
+
+
+def _probe_call(ptype: str, fn, *args, **kwargs):
+    """调 v5 探测函数：PermissionError → 权限中文提示（failed）；其它异常
+    → 统一 RuntimeError 中文包装（不让任务线程裸崩/裸 traceback）。"""
+    try:
+        return fn(*args, **kwargs)
+    except PermissionError as exc:
+        raise RuntimeError(f"{ptype} {_PROBE_PERM_HINT} — {exc}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"{ptype} 探测执行失败: {exc}") from exc
+
+
+def _probe_result(ptype: str, status: str, summary: str, data: dict,
+                  evidence: List[str], started: float) -> dict:
+    return {"type": ptype, "status": status, "summary": summary,
+            "data": data, "evidence": evidence,
+            "duration_ms": round((time.perf_counter() - started) * 1000)}
+
+
+def make_probe_runner(engine):
+    """主动探测（契约 §4 #11）：⏻ 长任务、✂ 可取消。
+
+    params：
+    - type（必填，大小写不敏感）：icmp | dns | dhcp | arp | vlan；
+    - icmp/vlan：target（必填，IP 或域名）、count（1–20，默认 4）、
+      timeout（0.2–10 秒，默认 2.0）；
+    - dns：dns_server（必填 IPv4）、domain（默认 www.baidu.com）、
+      expected_ip（可选）、timeout（0.2–30 秒，默认 5.0）；
+    - dhcp：timeout（1–30 秒，默认 6.0）；
+    - arp：ip（必填）、repeat（1–10，默认 3）、timeout（0.2–10 秒，默认 2.0）。
+
+    统一输出：{"type", "status"(ok|warn|fail|na), "summary"(一句中文结论),
+    "data"(按类型结构化字段), "evidence"(文本行), "duration_ms"}。
+
+    取消（✂）：阻塞探测（icmp/vlan 多包、arp 多轮、dhcp 广播等待）调用前
+    检查 task.stop_event；调用返回后再检查一次——取消后任务 cancelled、
+    已产生的阶段事件保留。dhcp_probe 单次最长 30s 无法中途打断，只能在
+    调用前检查（docs/LINUX_SERVICE.md §4.4 已注明）。
+    """
+
+    def run(task: TaskState, params: dict, emit) -> dict:
+        # ── 参数校验全部在探测启动前完成（ValueError → 任务 failed） ──
+        ptype = _probe_type(params.get("type"))
+        if ptype in ("icmp", "vlan"):
+            target = _probe_str(params.get("target"), "target")
+            count = _traffic_int(params.get("count", 4), "count", 1, 20,
+                                 required=False, default=4)
+            timeout = _probe_float(params.get("timeout", 2.0), "timeout",
+                                   0.2, 10.0, required=False, default=2.0)
+        elif ptype == "dns":
+            dns_server = _probe_ipv4(params.get("dns_server"), "dns_server")
+            domain = _probe_str(params.get("domain", "www.baidu.com"), "domain")
+            expected_ip = params.get("expected_ip") or ""
+            if expected_ip and not isinstance(expected_ip, str):
+                raise ValueError(f"expected_ip 必须是字符串: {expected_ip}")
+            expected_ip = expected_ip.strip()
+            timeout = _probe_float(params.get("timeout", 5.0), "timeout",
+                                   0.2, 30.0, required=False, default=5.0)
+        elif ptype == "dhcp":
+            timeout = _probe_float(params.get("timeout", 6.0), "timeout",
+                                   1.0, 30.0, required=False, default=6.0)
+        else:  # arp
+            ip = _probe_str(params.get("ip"), "ip")
+            repeat = _traffic_int(params.get("repeat", 3), "repeat", 1, 10,
+                                  required=False, default=3)
+            timeout = _probe_float(params.get("timeout", 2.0), "timeout",
+                                   0.2, 10.0, required=False, default=2.0)
+
+        started = time.perf_counter()
+        emit("task", "running",
+             detail=f"开始主动探测 · {ptype}" + (
+                 f" → {params.get('target') or params.get('ip') or params.get('dns_server') or '本机网段'}"))
+        task.progress["total"] = 1
+        if task.stop_event.is_set():
+            emit("task", "cancelled", detail="已取消，未执行探测")
+            return _probe_result(ptype, "na", "已取消，未执行探测", {}, [], started)
+
+        evidence: List[str] = []
+        if ptype == "icmp" or ptype == "vlan":
+            fn = engine.icmp_ping if ptype == "icmp" else engine.vlan_probe
+            reachable, rtts, err = _probe_call(
+                ptype, fn, target, count=count, timeout=timeout)
+            label = "ICMP" if ptype == "icmp" else "VLAN"
+            rtts = list(rtts or [])
+            avg = round(sum(rtts) / len(rtts), 1) if rtts else None
+            evidence = [f"第 {i} 包: {r} ms" for i, r in enumerate(rtts, 1)]
+            if err:
+                evidence.append(str(err))
+            if reachable:
+                status = "ok"
+                summary = (f"{label} 可达 · {len(rtts)} 包应答 · 平均 {avg} ms"
+                           if rtts else f"{label} 可达（无时延样本）")
+            else:
+                status = "fail"
+                summary = f"{label} 不可达" + (f"（{err}）" if err else "（无应答）")
+            data = {"target": target, "count": count, "timeout": timeout,
+                    "reachable": bool(reachable), "rtts_ms": rtts,
+                    "avg_rtt_ms": avg, "err": err}
+        elif ptype == "dns":
+            status, answers, rtt, err = _probe_call(
+                ptype, engine.dns_probe, dns_server, domain=domain,
+                expected_ip=expected_ip, timeout=timeout)
+            if err:
+                evidence.append(str(err))
+            evidence.extend(f"A 记录: {a}" for a in (answers or []))
+            _dns_sum = {"ok": "DNS 查询正常", "warn": "DNS 解析结果与预期不符（疑似重定向/劫持）",
+                        "fail": "DNS 查询失败", "na": "DNS 参数错误"}
+            summary = _dns_sum.get(status, f"DNS 状态: {status}")
+            if err:
+                summary += f"（{err}）"
+            data = {"dns_server": dns_server, "domain": domain,
+                    "expected_ip": expected_ip or None, "timeout": timeout,
+                    "answers": list(answers or []), "rtt_ms": rtt, "err": err}
+        elif ptype == "dhcp":
+            servers, err = _probe_call(ptype, engine.dhcp_probe, timeout)
+            servers = list(servers or [])
+            if err:
+                status = "fail"
+                summary = f"DHCP 探测失败：{err}"
+                evidence.append(str(err))
+            elif not servers:
+                status = "fail"
+                summary = "未发现任何 DHCP 服务器应答（超时内无 Offer）"
+            elif len(servers) == 1:
+                status = "ok"
+                summary = "仅 1 台 DHCP 服务器应答（正常）"
+            else:
+                status = "warn"
+                summary = f"发现 {len(servers)} 台 DHCP 服务器应答 — 疑似私接路由器/非法 DHCP"
+            evidence.extend(
+                f"服务器 {s.get('ip', '?')} → 分配 {s.get('yiaddr', '?')}"
+                f"（{s.get('rtt', '?')} ms）" for s in servers)
+            data = {"timeout": timeout, "servers": servers}
+        else:  # arp
+            macs, status, err = _probe_call(ptype, engine.arp_probe, ip,
+                                            repeat=repeat, timeout=timeout)
+            macs = list(macs or [])
+            if err:
+                evidence.append(str(err))
+            evidence.extend(f"采样 MAC: {m}" for m in macs)
+            _arp_sum = {"ok": "单一稳定 MAC，无冲突",
+                        "warn": "ARP 采样异常（多个 MAC 或跨网段无法判断）",
+                        "fail": "目标不可达且无 ARP 条目"}
+            summary = _arp_sum.get(status, f"ARP 状态: {status}")
+            if err:
+                summary += f"（{err}）"
+            data = {"ip": ip, "repeat": repeat, "timeout": timeout,
+                    "macs": macs, "err": err}
+        task.progress["done"] = 1
+        if task.stop_event.is_set():
+            # 探测已跑完但期间被取消：保留结果，任务级状态由管理器置 cancelled
+            emit("task", "cancelled", detail="已取消（探测已完成，结果保留）")
+        else:
+            emit("task", "ok", detail=summary)
+        return _probe_result(ptype, status, summary, data, evidence, started)
+
+    return run
+
+
 # ── 管理器装配 ────────────────────────────────────────────────────────────
 
 def build_manager(engine=None) -> TaskManager:
@@ -840,6 +1056,7 @@ def build_manager(engine=None) -> TaskManager:
     mgr.register("traffic_send", make_traffic_send_runner(engine))
     mgr.register("traffic_recv", make_traffic_recv_runner(engine))
     mgr.register("security_check", make_security_check_runner(engine))
+    mgr.register("probe", make_probe_runner(engine))
     return mgr
 
 

@@ -97,6 +97,26 @@
   </div>
 
   <div class="card">
+    <h2>安全核查（只读：DHCP snooping / DAI / DNS / 端口隔离 / 端口安全）</h2>
+    <div class="row">
+      <input type="text" id="secDevfile" placeholder="设备清单文件路径（devices.txt / devices.xlsx）" value="devices.txt">
+      <input type="text" id="secPort" placeholder="SSH 端口（默认 22）" style="min-width:100px;flex:0 0 130px">
+      <button id="secStart">开始核查</button>
+      <button id="secStop" class="danger" disabled>停止</button>
+      <span id="secStatus" class="muted"></span>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <label class="muted"><input type="checkbox" class="sec-item" value="dhcp_snooping" checked> DHCP Snooping</label>
+      <label class="muted"><input type="checkbox" class="sec-item" value="dai" checked> DAI</label>
+      <label class="muted"><input type="checkbox" class="sec-item" value="dns" checked> DNS</label>
+      <label class="muted"><input type="checkbox" class="sec-item" value="vlan_isolate" checked> 端口隔离</label>
+      <label class="muted"><input type="checkbox" class="sec-item" value="port_security" checked> 端口安全</label>
+      <span class="muted">只读查询，不下发任何配置；只给修复建议</span>
+    </div>
+    <div id="secResult" style="margin-top:10px"></div>
+  </div>
+
+  <div class="card">
     <h2>连通性测试（P0 演示能力）</h2>
     <div class="row">
       <input type="text" id="devfile" placeholder="设备清单文件路径（devices.txt / devices.xlsx）" value="devices.txt">
@@ -395,6 +415,107 @@ async function stopTraffic() {
   try { await api("/api/tasks/" + trTask + "/cancel", {method: "POST"}); } catch (e) {}
 }
 
+// ── 安全核查（security_check，只读） ────────────────────────────────────────
+let secTask = null, secTimer = null;
+const SEC_MARK = {ok: "✅ 合规", warn: "⚠️ 关注", fail: "❌ 不合规", na: "➖ 无法判断"};
+const SEC_CLS = {ok: "ok", warn: "warn", fail: "bad", na: "muted"};
+function secSetState(running) {
+  $("secStart").disabled = running; $("secStop").disabled = !running;
+}
+async function startSecurity() {
+  const path = $("secDevfile").value.trim();
+  if (!path) { $("secStatus").textContent = "请先填写设备清单路径"; return; }
+  const items = [...document.querySelectorAll(".sec-item:checked")].map(c => c.value);
+  if (!items.length) { $("secStatus").textContent = "请至少勾选一项核查内容"; return; }
+  const params = {devices: {path}, items};
+  const portRaw = $("secPort").value.trim();
+  if (portRaw) {
+    const port = parseInt(portRaw, 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      $("secStatus").textContent = "SSH 端口必须是 1~65535 的整数"; return;
+    }
+    params.port = port;
+  }
+  $("secResult").textContent = "";
+  try {
+    const t = await api("/api/tasks", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({kind: "security_check", params})});
+    secTask = t.task_id; secSetState(true);
+    $("secStatus").textContent = "任务 " + secTask + " 运行中…";
+    secTimer = setInterval(pollSecurity, 1000);
+    pollSecurity();
+  } catch (e) { $("secStatus").textContent = "启动失败：" + e.message; }
+}
+async function pollSecurity() {
+  if (!secTask) return;
+  try {
+    const t = await api("/api/tasks/" + secTask);
+    if (t.state === "running" || t.state === "pending") {
+      const p = t.progress || {};
+      const cur = p.current ? " · 当前 " + p.current : "";
+      $("secStatus").textContent = "任务 " + secTask + " 运行中…" +
+        (p.total ? ` (${p.done ?? 0}/${p.total} 台)` : "") + cur;
+      return;
+    }
+    clearInterval(secTimer); secTimer = null; secSetState(false);
+    $("secStatus").textContent = "任务结束：" + t.state + (t.error ? " · " + t.error : "");
+    renderSecurityResult(t.result);
+    refreshHealth();
+  } catch (e) { clearInterval(secTimer); secSetState(false); $("secStatus").textContent = "轮询失败：" + e.message; }
+}
+function renderSecurityResult(res) {
+  const box = $("secResult");
+  box.textContent = "";
+  if (!res || !Array.isArray(res.rows)) return;
+  const sm = res.summary || {};
+  const head = document.createElement("div");
+  head.className = "muted";
+  head.style.marginBottom = "6px";
+  head.textContent = `汇总：✅ ${sm.ok ?? 0} · ⚠️ ${sm.warn ?? 0} · ❌ ${sm.fail ?? 0} · ➖ ${sm.na ?? 0}`;
+  box.appendChild(head);
+  for (const row of res.rows) {
+    const card = document.createElement("div");
+    card.style.cssText = "border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin-bottom:8px";
+    const title = document.createElement("div");
+    title.style.fontWeight = "600";
+    title.innerHTML = `${escHtml(row.host)} <span class="muted">${escHtml(row.devtype || "")}</span> ` +
+      `<span class="${SEC_CLS[row.status] || ""}">${escHtml(SEC_MARK[row.status] || row.status)}</span>`;
+    card.appendChild(title);
+    if (row.error) {
+      const err = document.createElement("div");
+      err.className = "bad";
+      err.textContent = row.error;
+      card.appendChild(err);
+    }
+    for (const it of (row.items || [])) {
+      const line = document.createElement("div");
+      line.style.marginTop = "4px";
+      line.innerHTML = `<span class="${SEC_CLS[it.status] || ""}">${escHtml(SEC_MARK[it.status] || it.status)}</span> ` +
+        `<b>${escHtml(it.label || it.key)}</b>`;
+      card.appendChild(line);
+      for (const d of (it.detail || [])) {
+        const dv = document.createElement("div");
+        dv.className = "muted";
+        dv.textContent = "· " + d;
+        card.appendChild(dv);
+      }
+      if (it.advice && it.status !== "ok" && it.status !== "na") {
+        const av = document.createElement("div");
+        av.className = "warn";
+        av.style.whiteSpace = "pre-wrap";
+        av.textContent = "建议：" + it.advice;
+        card.appendChild(av);
+      }
+    }
+    box.appendChild(card);
+  }
+}
+async function stopSecurity() {
+  if (!secTask) return;
+  try { await api("/api/tasks/" + secTask + "/cancel", {method: "POST"}); } catch (e) {}
+}
+
 function refreshAll() {
   refreshHealth(); refreshGateways(); refreshReports();
 }
@@ -403,6 +524,8 @@ $("start").onclick = startTest;
 $("cancel").onclick = cancelTask;
 $("trStart").onclick = startTraffic;
 $("trStop").onclick = stopTraffic;
+$("secStart").onclick = startSecurity;
+$("secStop").onclick = stopSecurity;
 $("trMode").onchange = trModeChanged;
 $("trRate").addEventListener("input", trRateWarn);
 trModeChanged();

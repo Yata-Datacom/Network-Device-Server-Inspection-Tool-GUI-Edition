@@ -52,7 +52,7 @@
 | 组件 | 位置 | 说明 |
 |---|---|---|
 | 守护进程 | `netinspect_service/api.py`（入口 `netinspectd`） | FastAPI + uvicorn；`--host/--port/--reload/--token/--token-file`；token 鉴权中间件 + 访问日志脱敏 |
-| 任务管理 | `netinspect_service/tasks.py` | TaskManager/TaskState/TaskEvent + 5 个 P0 runner + 本地操作 |
+| 任务管理 | `netinspect_service/tasks.py` | TaskManager/TaskState/TaskEvent + P0/P1 runner（连通性/巡检/备份/基线/流量/安全/主动探测）+ 本地操作 |
 | 引擎适配 | `netinspect_service/engine.py` | HeadlessEngine：v5 引擎懒加载 + 解绑调用 |
 | CLI | `netinspect_service/cli.py`（入口 `netinspect-cli`） | 标准库 urllib；`--url/--token/--local/--json/--follow`；token 只走 `Authorization` 头 |
 | 占位 Web 控制台 | `netinspect_service/static/index.html` | 仅验证 API 连通与任务流；token 换 HttpOnly cookie（不写浏览器存储）；**正式界面按契约另行设计** |
@@ -68,11 +68,12 @@
 | **P1（已落地·第二项）** | **报告导出 API**：`POST /api/reports/export`（巡检 html/csv/xlsx、连通性 csv，经 `engine.py` 适配层复用引擎 `generate_*_report`，零业务逻辑复制）+ `GET /api/reports/{name}` 白名单校验/附件下载；CLI `export`、占位 Web 控制台导出按钮与下载链接 | ✅ |
 | **P1（已落地·第三项）** | **流量测试（发送/接收）**：新增任务类型 `traffic_send` / `traffic_recv`（不新增 HTTP 路由，复用 `POST /api/tasks`，token 鉴权与 SSE 进度自动覆盖），经 `engine.base` 复用 v5 `TrafficGenerator`/`Stats`/`TCPServer`，零复制发包/收包实现。**发送侧统计口径：只统计发包**（v5 发生器只发不收），`recv_packets`/`loss_packets` 恒为 `null`（不编数字），收包/丢包看接收侧任务或对端；`rate=0` 不限速时结果带 `unlimited_rate: true`（契约 §8.5 要求警示）。接收侧 `connections` 固定 0（TCPServer 未暴露累计连接数，note 如实说明）。端口被占用、raw socket 无权限（Linux 上 icmp/tcp-syn 需 root 或 `CAP_NET_RAW`）→ 任务 `failed` + 中文提示，daemon 不崩；参数校验统一 `ValueError` → `failed`。CLI `traffic-send`/`traffic-recv`、占位 Web 控制台「流量测试」卡片（rate=0 警示、继续用 cookie 会话） | ✅ |
 | **P1（已落地·第四项）** | **安全核查**：新增任务类型 `security_check`（不新增 HTTP 路由，复用 `POST /api/tasks`，kind=`security_check`；token 鉴权、SSE 进度流与取消端点自动覆盖）。DeviceEntry[] → 逐台逐项**只读**核查（DHCP snooping / DAI / DNS / 端口隔离 / 端口安全）+ 修复建议：下发命令只来自 v5 `SECURITY_CHECKS`（全部 display/show 查询，**只读不推配置**），判定经 `engine.py` 懒加载透传 v5 `judge_security_item`——判定逻辑/命令表零复制；支持 `items` 子集（未知项 → 中文参数错误）与 `port`（默认 22）；命令表外的设备类型（如 linux）整台跳过不建连接；单台连接失败不中断其他设备；取消在设备边界与核查项之间检查、已完成结果保留；设备级状态由最差项决定（fail→异常 / warn→警告 / 其余→通过）。CLI `security` 子命令（每台每项 ✅/⚠️/❌/➖ + 建议）。占位 Web 控制台卡片因改动量超本轮约定暂缺 | ✅ |
-| P1（其余规划） | 主动探测、环路在线两轮采样、known_hosts 管理；占位 Web 控制台安全核查卡片 | 📋 |
-| P2（规划） | 环路离线分析 API 化、GUI 连接 daemon（共享任务视图）、定时任务（cron 表达式内置） | 📋 |
+| **P1（已落地·第五项）** | **主动探测**：新增任务类型 `probe`（不新增 HTTP 路由，复用 `POST /api/tasks`，kind=`probe`；token 鉴权、SSE 进度流与取消端点自动覆盖）。单次探测（一次任务一次探测，不循环设备）：`icmp` / `dns` / `dhcp` / `arp` / `vlan`（大小写不敏感），探测逻辑 100% 透传 v5 `icmp_ping`/`dns_probe`/`dhcp_probe`/`arp_probe`/`vlan_probe`（经 `engine.py` 懒加载），服务层零复制。统一输出形状 `{"type", "status"(ok/warn/fail/na), "summary"(一句中文结论), "data", "evidence", "duration_ms"}`（见 §4.4）。权限/平台：dhcp/dns 等探测在 Linux 非 root（raw socket/广播发送被拒，`PermissionError`）→ 任务 `failed` + 中文提示「需要 root 或 CAP_NET_RAW / Windows 以管理员身份运行」，daemon 不崩不挂起。取消（✂）：阻塞探测调用前检查 `stop_event`、调用返回后再检查——取消后 `cancelled`、阶段事件保留；`dhcp_probe` 单次最长 30s 无法中途打断（仅调用前检查）。CLI `probe` 子命令（结论 + 结构化数据 + evidence）。占位 Web 控制台探测卡片本轮跳过（改动量约定），后续补 | ✅ |
+| P1（其余规划） | 环路在线两轮采样、known_hosts 管理；占位 Web 控制台安全核查/主动探测卡片 | 📋 |
+| P2（规划） | 环路离线分析 API 化、GUI 连接 daemon（共享任务视图）、定时任务（cron 表达式内置；探测的「定时」同属 P2） | 📋 |
 
 任务类型名（`POST /api/tasks` 的 `kind`）：`connectivity` / `inspect_single` /
-`inspect_batch` / `backup` / `baseline` / `traffic_send` / `traffic_recv` / `security_check`。
+`inspect_batch` / `backup` / `baseline` / `traffic_send` / `traffic_recv` / `security_check` / `probe`。
 参数与结果结构见契约 §3/§4、本文 §4.2 与 `tests/test_service.py` 的用例（活文档）。
 
 ## 4. API 速查
@@ -266,6 +267,74 @@ curl -OJ -H "Authorization: Bearer $NETINSPECT_TOKEN" \
   任务 `cancelled`、**已完成的结果行保留**（不强杀 SSH，与 GUI 行为一致）。
 - 参数校验错误统一 `ValueError` → 任务 `failed` + 中文错误信息（不裸 traceback）。
 
+### 4.4 主动探测任务（P1 第五项；契约 §4 #11）
+
+不新增路由——`probe` 只是 `POST /api/tasks` 的一个新 `kind`（token 鉴权、
+SSE 进度流、取消端点自动覆盖；未知 `kind` 仍 400）。契约 §9.1 的 `/probes`
+是前端路由建议，本服务不为其新增 HTTP 端点。探测实现 100% 透传 v5
+`icmp_ping` / `dns_probe` / `dhcp_probe` / `arp_probe` / `vlan_probe`
+（经 `engine.py` 懒加载），服务层只做参数校验、状态归一与事件编排，零复制。
+一次任务 = 一次单次探测（不循环设备）。
+
+**`probe`（主动探测）** `params`：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `type` | str | 是 | `icmp` / `dns` / `dhcp` / `arp` / `vlan`（大小写不敏感）；其它值 → 参数错误 |
+| `target` | str | icmp/vlan 必填 | IP 或域名（icmp 交系统 ping，支持域名） |
+| `count` | int | 否 | icmp/vlan 发包个数，`1..20`，默认 4 |
+| `timeout` | float | 否 | 见下；越界/非法 → 参数错误，不静默截断 |
+| `dns_server` | str | dns 必填 | DNS 服务器 IPv4（非法 → 参数错误） |
+| `domain` | str | 否 | dns 查询域名，默认 `www.baidu.com` |
+| `expected_ip` | str | 否 | dns 预期解析 IP（用于发现重定向/劫持） |
+| `ip` | str | arp 必填 | arp 目标 IP |
+| `repeat` | int | 否 | arp 采样轮数，`1..10`，默认 3 |
+
+`timeout` 范围与默认值：icmp/vlan/arp `0.2..10` 秒（默认 2.0）；dns
+`0.2..30` 秒（默认 5.0）；dhcp `1..30` 秒（默认 6.0）。
+
+**统一输出形状**（`task.result`，所有 type 一致）：
+
+```json
+{"type": "dns", "status": "ok", "summary": "一句中文结论",
+ "data": {"…": "按类型的结构化字段"}, "evidence": ["文本行…"], "duration_ms": 123}
+```
+
+- `status` ∈ `ok` / `warn` / `fail` / `na`；`summary` 为一句中文结论；
+  `evidence` 为证据文本行（时延/应答/MAC 等）；`duration_ms` 为实际耗时。
+- `data` 按类型：
+  - **icmp/vlan**：`{"target", "count", "timeout", "reachable", "rtts_ms", "avg_rtt_ms", "err"}`——
+    `reachable→ok` 否则 `fail`；`rtts_ms` 为空列表时 `avg_rtt_ms` 为 `null`；
+  - **dns**：`{"dns_server", "domain", "expected_ip", "timeout", "answers", "rtt_ms", "err"}`——
+    `status` 直接用 v5 判定（ok/warn/fail/na；warn=解析 IP 与预期不符，疑似重定向）；
+  - **dhcp**：`{"timeout", "servers"}`——按应答服务器个数判状态：0 个 → `fail`、
+    1 个 → `ok`、>1 个 → `warn`（疑似私接路由器/非法 DHCP）；v5 返回的 `err`
+    （如绑定 UDP 68 失败）非空 → `fail` + 中文说明进 `summary`/`evidence`；
+  - **arp**：`{"ip", "repeat", "timeout", "macs", "err"}`——`status` 直接用 v5
+    判定（ok=单一稳定 MAC / warn=多 MAC 或跨网段无法判断 / fail=不可达）。
+- v5 探测函数抛出的任何异常都被捕获 → 任务 `failed` + 中文提示（不让任务线程崩）。
+
+**权限/平台**：`dhcp_probe`（广播 + UDP 68）与 `dns_probe` 等探测在 Linux
+非 root 时 raw socket/广播发送可能抛 `PermissionError` → 任务 `failed` +
+中文提示「需要 root 或 CAP_NET_RAW 权限；Windows 需要以管理员身份运行」，
+daemon 不崩、不挂起、其它任务不受影响；Windows 下同理给友好提示。
+`icmp`/`vlan` 走系统 ping（v5 设计取舍，无需特权），`arp` 走系统命令 +
+本机 ARP 表，均无权限要求。
+
+**取消（✂）**：`icmp`/`vlan` 多包 ping、`arp` 多轮采样是阻塞调用
+（`count*timeout` / `repeat*(timeout+0.25)` 秒级），runner 在调用前与调用
+返回后各检查一次 `task.stop_event`——取消后任务 `cancelled`、已产生的阶段
+事件（running 等）保留。`dhcp_probe` 单次最长 30s 无法中途打断，只能在
+调用前检查（已注明）。
+
+示例：
+
+```bash
+curl -H "Authorization: Bearer $NETINSPECT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"kind":"probe","params":{"type":"icmp","target":"192.0.2.1","count":4}}' \
+  http://127.0.0.1:8377/api/tasks
+```
+
 ## 5. 部署
 
 ### 5.1 手动运行（开发/试用）
@@ -358,6 +427,9 @@ netinspect-cli traffic-recv --port 8080 --duration 30
 netinspect-cli security --devices devices.txt                     # 安全核查（只读，缺省全 5 项）
 netinspect-cli security --host 192.0.2.1 --user admin --password-env DEV_PASS \
     --items dhcp_snooping,dai                                      # 单机 + 核查项子集
+netinspect-cli probe icmp --target 192.0.2.1                      # 主动探测（kind=probe）
+netinspect-cli probe dns --dns-server 192.0.2.53 --domain www.baidu.com --expected-ip 93.184.216.34
+netinspect-cli probe dhcp / probe arp --ip 192.0.2.1 / probe vlan --target 192.0.2.2
 netinspect-cli export --task t0001-ab12cd --format html
 netinspect-cli export --task t0001-ab12cd --format csv --out ./report.csv
 netinspect-cli --json export --task t0001-ab12cd --format xlsx --out ./reports/
@@ -404,8 +476,9 @@ localStorage/sessionStorage，页面后续 fetch 与 EventSource 均通过 cooki
 | 报告导出 API（P1 第二项，Windows 实测） | ✅ 全量 pytest 361 项（2026-12-27 合并上游后重跑）：`.venv-build` 无 fastapi 时 345 通过 / 16 跳过 / 0 失败；WSL xvfb + fastapi/httpx 下 361 项全通过 / 0 跳过。新增 13 个用例覆盖：三格式导出落盘（CSV BOM+固定表头、HTML 转义、xlsx Summary/Details 两表与告警浅橙高亮）、任务不存在 404 / 未完成/失败/取消 409 / 非法 format 400 / connectivity 非 csv 400、下载 200+`Content-Disposition`+按扩展名 Content-Type / `../` 与 `a/b` 与空名 400 / 不存在 404 / 无 token 401、同秒重名追加 `_1/_2` 不覆盖、openpyxl 缺失 JSON 明确报错无 traceback、CLI `export`（含 `--out` 下载与 `--json`）；ruff All checks passed |
 | 流量测试 API（P1 第三项，Windows 实测） | ✅ 全量 pytest 372 项（2026-12-28，`.venv-build` Python 3.11）：355 通过 / 17 跳过 / 0 失败（17 跳过均为缺 fastapi 的 API 用例，含新增 1 个 traffic API 用例；WSL 装 `.[dev,service]` 后应全跑）。新增 11 个用例实测：TCP 回环 recv+send（接收侧 `recv_packets>0` 且 `recv_bytes>0`；发送侧 `sent_packets>0`、`recv_packets`/`loss_packets` 为 `null`）、UDP 回环发送 `sent_packets>0`、`rate=0` → `unlimited_rate: true`、取消 30s `traffic_recv`（`cancelled`、约 1s 内结束、端口随后可重新监听）、参数校验 13+5 项（缺 target / duration=0/61/非整数 / protocol=smtp / concurrency=0/17 / packet_size 越界 / 端口非法 / 缺端口 → 均 `failed` + 中文错误、无 traceback）、monkeypatch `TrafficGenerator.start` 抛 `PermissionError` → `failed` 且错误含 root/CAP_NET_RAW 提示、后续任务不受影响、TCPServer bind 失败（端口占用）→ `failed` + 「占用」提示、TCP 打无监听端口仍 `ok`（不编数字）；CLI `--local` 实测：udp 1s 发 299 包/19136 字节（平均 298 pps）、`TCP_SYN` 归一为 `tcp-syn` 发 99 包、非法协议退出码 1；ruff All checks passed |
 | 安全核查（P1 第四项，Windows 实测） | ✅ 全量 pytest 381 项（2026-12-28，`.venv-build` Python 3.11）：364 通过 / 17 跳过 / 0 失败（17 跳过均为缺 fastapi 的 API 用例；WSL 装 `.[dev,service]` 后应全跑）。新增 9 个用例实测：正常路径（DHCP snooping 关闭→`fail`、开启且绑定表有条目→`ok`、空输出→`na`，设备级=最差项「异常/警告/通过」）、**只读白名单**（runner 收到的 cmds 全部来自 v5 `SECURITY_CHECKS` 对应厂商表且以 display/show 开头，2 台×5 项共 10 次 run_commands）、linux 类型整台跳过不建连接不下发命令、单台 SSH 失败不中断其他设备、中途取消 `cancelled` 且尽快结束/已完成部分保留、`items` 子集按 SECURITY_ORDER 排序、未知 items/非法 port → `failed` + 中文错误、CLI `security` 解析；ruff All checks passed |
+| 主动探测（P1 第五项，Windows 实测） | ⚠️ 功能验证通过、全量套件受会话沙箱环境限制（2026-12-28，`.venv-build` Python 3.11）：全量 pytest 388 项：317 通过 / 17 跳过 / **0 失败** / 54 setup 错误——54 个错误全部为「当前 DSH 沙箱环境无法创建/枚举 `tmp_path` 临时目录（WinError 5 拒绝访问）」，属环境问题且含大量既有用例（最小 `tmp_path` 用例同样报错；权限修复脚本因审批通道不可用未能执行），正常终端/WSL 环境应全跑。probe 的 7 个新用例**不依赖 tmp_path**（探测用例全程不写文件，数据目录用固定相对路径），本环境实测 7/7 通过：5 种 type 正常路径（status/summary/data 形状、默认参数透传、大小写不敏感）、dhcp 服务器个数 0/1/>1→fail/ok/warn 与 err→fail、参数校验 21 项（未知 type/缺 target/count 越界/timeout 越界/非数字/repeat 越界/dns_server 非法 IPv4 → `failed` + 中文、无 traceback、不触发探测）、假引擎 `PermissionError` → `failed` + 「root/CAP_NET_RAW/管理员」提示且后续任务不受影响、阻塞探测中取消 → `cancelled` + 阶段事件保留 + 结果保留、启动前取消 → 不执行探测、CLI `probe` 解析；另用独立脚本（不经 pytest fixture）复跑全部场景通过；ruff All checks passed。残留：本会话沙箱创建的 `pytest-tmp-*` 临时目录因 ACL 无法删除（待人工清理） |
 | ruff（`ruff check .`，门禁 E9/F/B 已随上游合入） | ✅ All checks passed（`netinspect_service/api.py` 8 处 B904 已补 `from exc` / `from None`） |
 | systemd 真机部署 | ⏳ 待 Linux 环境验证（单元文件为示例模板） |
-| P1 能力（token 鉴权 + 报告导出 API + 流量测试 + 安全核查） | ✅ 均已落地（其余 P1：主动探测/环路采样/known_hosts 📋；占位 Web 控制台安全核查卡片 📋） |
+| P1 能力（token 鉴权 + 报告导出 API + 流量测试 + 安全核查 + 主动探测） | ✅ 均已落地（其余 P1：环路采样/known_hosts 📋；占位 Web 控制台安全核查/主动探测卡片 📋） |
 
 > 本文档与代码不一致时，以代码为准并回来修文档（与契约 §11 同一约定）。
