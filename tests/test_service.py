@@ -15,6 +15,7 @@ test_service.py —— Linux 服务化骨架测试（netinspect_service）
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import csv
 import io
 import json
@@ -2188,3 +2189,279 @@ def test_cli_parser_ring():
     args = build_parser().parse_args(["ring", "--ring-devfile", "devices.txt"])
     assert args.interval_seconds == 1800.0 and args.device_class == "aggregation"
     assert args.rules == ""
+
+
+# ── known_hosts 管理 + SSH 严格主机密钥（P1 第七项） ───────────────────────
+# 说明：本组用例不用 tmp_path fixture（本派单沙箱无法枚举 pytest 临时目录，
+# WinError 5；用 tempfile.mkdtemp 自建、尽力清理，普通终端/WSL 同样可跑）；
+# paramiko 不可用时整体跳过。
+
+@contextmanager
+def _kh_env(path=None, strict=None):
+    """临时设置 known_hosts 相关环境变量，退出时恢复原值。"""
+    keys = ("NETINSPECT_KNOWN_HOSTS", "NETINSPECT_HOSTKEY_STRICT")
+    saved = {k: os.environ.get(k) for k in keys}
+    if path is not None:
+        os.environ["NETINSPECT_KNOWN_HOSTS"] = str(path)
+    if strict is not None:
+        os.environ["NETINSPECT_HOSTKEY_STRICT"] = str(strict)
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _kh_mktmp() -> str:
+    """临时目录（仓库工作区内）：本派单沙箱禁止向系统临时目录写文件、且
+    mkdtemp 产物不可写，故用 os.makedirs 在工作区建唯一目录（写/删均可用），
+    测试尽力清理；普通终端同样可跑。"""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    name = f".kh-test-{os.getpid()}-{time.time_ns()}"
+    path = os.path.join(root, name)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _kh_clean(path: str) -> None:
+    import shutil
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
+
+
+class _FakeHostKeyClient:
+    """假 paramiko SSHClient：记录 load/save host keys 调用，connect 抛指定异常。"""
+
+    def __init__(self, connect_exc=None):
+        self.connect_exc = connect_exc
+        self.loaded = None
+        self.saved = None
+        self.connect_calls = 0
+
+    def load_host_keys(self, path):
+        self.loaded = path
+
+    def save_host_keys(self, path):
+        self.saved = path
+
+    def connect(self, **kwargs):
+        self.connect_calls += 1
+        if self.connect_exc is not None:
+            raise self.connect_exc
+
+
+def test_known_hosts_missing_file_returns_empty():
+    """文件不存在 → known_hosts_list() == []；forget → existed=False、removed=0；
+    环境变量 NETINSPECT_KNOWN_HOSTS 非空时优先生效。"""
+    pytest.importorskip("paramiko")
+    from netinspect_service.engine import HeadlessEngine
+    eng = HeadlessEngine()
+    tmp = _kh_mktmp()
+    try:
+        missing = os.path.join(tmp, "sub", "known_hosts")
+        with _kh_env(path=missing):
+            assert eng.known_hosts_path() == missing
+            assert eng.known_hosts_list() == []
+            info = eng.known_hosts_forget("192.0.2.1")
+        assert info == {"path": missing, "removed": 0,
+                        "ignored_hashed": 0, "existed": False}
+    finally:
+        _kh_clean(tmp)
+
+
+def test_known_hosts_list_parses_entry():
+    """合法记录可解析：host 原样 / keytype / bits（key.get_bits()）/
+    fingerprint（MD5 冒号 hex）；整条记录 JSON 可化。"""
+    paramiko = pytest.importorskip("paramiko")
+    from netinspect_service.engine import HeadlessEngine
+    key = paramiko.RSAKey.generate(1024)
+    tmp = _kh_mktmp()
+    try:
+        path = os.path.join(tmp, "known_hosts")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("# 注释行\n")
+            fh.write(f"192.0.2.1 ssh-rsa {key.get_base64()}\n")
+        eng = HeadlessEngine()
+        with _kh_env(path=path):
+            rows = eng.known_hosts_list()
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["host"] == "192.0.2.1"
+        assert row["keytype"] == "ssh-rsa"
+        assert row["bits"] == 1024
+        assert row["fingerprint"] == ":".join(f"{b:02x}" for b in key.get_fingerprint())
+        json.dumps(rows)                                   # JSON 可化
+    finally:
+        _kh_clean(tmp)
+
+
+def test_known_hosts_forget_removes_only_target():
+    """forget 只删目标主机（忽略大小写）：注释/空行/其它主机行保留；
+    removed 计数正确；文件不存在的主机 → removed=0。"""
+    paramiko = pytest.importorskip("paramiko")
+    from netinspect_service.engine import HeadlessEngine
+    k1 = paramiko.RSAKey.generate(1024)
+    k2 = paramiko.RSAKey.generate(1024)
+    tmp = _kh_mktmp()
+    try:
+        path = os.path.join(tmp, "known_hosts")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("# 注释行\n")
+            fh.write("\n")
+            fh.write(f"192.0.2.1 ssh-rsa {k1.get_base64()}\n")
+            fh.write(f"SW-Core ssh-rsa {k2.get_base64()}\n")
+        eng = HeadlessEngine()
+        with _kh_env(path=path):
+            info = eng.known_hosts_forget("sw-CORE")      # 大小写不敏感
+        assert info == {"path": path, "removed": 1,
+                        "ignored_hashed": 0, "existed": True}
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        assert "SW-Core" not in text and k2.get_base64() not in text
+        assert "192.0.2.1" in text and k1.get_base64() in text
+        assert "# 注释行" in text
+        with _kh_env(path=path):
+            info = eng.known_hosts_forget("nosuch-host")
+        assert info["removed"] == 0 and info["existed"] is True
+    finally:
+        _kh_clean(tmp)
+
+
+def test_known_hosts_forget_hashed_kept_and_counted():
+    """hashed 条目（首字段 |1| 开头）无法按主机名匹配 → 原样保留并计入
+    ignored_hashed；同一文件里的明文主机行正常删除。"""
+    paramiko = pytest.importorskip("paramiko")
+    from netinspect_service.engine import HeadlessEngine
+    key = paramiko.RSAKey.generate(1024)
+    hashed_line = ("|1|FqM0J0eT7aBcDeFg|AAAAAAAAAAAAAAAAAAAAAAAAAAA= "
+                   f"ssh-rsa {key.get_base64()}")
+    tmp = _kh_mktmp()
+    try:
+        path = os.path.join(tmp, "known_hosts")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(hashed_line + "\n")
+            fh.write(f"192.0.2.1 ssh-rsa {key.get_base64()}\n")
+        eng = HeadlessEngine()
+        with _kh_env(path=path):
+            info = eng.known_hosts_forget("192.0.2.1")
+        assert info == {"path": path, "removed": 1,
+                        "ignored_hashed": 1, "existed": True}
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        assert hashed_line in text                        # hashed 行原样保留
+        assert "192.0.2.1" not in text
+        # hashed 条目本身也不能被「按主机名匹配」删除
+        with _kh_env(path=path):
+            info = eng.known_hosts_forget("|1|FqM0J0eT7aBcDeFg|AAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        assert info["removed"] == 0 and info["ignored_hashed"] == 1
+    finally:
+        _kh_clean(tmp)
+
+
+def test_known_hosts_forget_invalid_host_raises():
+    """host 为空/仅空白/含空白 → ValueError("主机名不能为空")（中文）。"""
+    pytest.importorskip("paramiko")
+    from netinspect_service.engine import HeadlessEngine
+    eng = HeadlessEngine()
+    for bad in ("", "   ", "a b", "\t"):
+        with pytest.raises(ValueError) as ei:
+            eng.known_hosts_forget(bad)
+        assert "主机名不能为空" in str(ei.value)
+
+
+def test_ssh_connect_strict_bad_hostkey_raises_valueerror():
+    """严格模式：client.connect 抛 BadHostKeyException → ValueError 中文
+    （含「主机密钥」「forget」与主机名）；连接前已 load_host_keys；
+    失败不写回；文件不存在时自动创建（0600 空文件）。"""
+    paramiko = pytest.importorskip("paramiko")
+    from netinspect_service.engine import HeadlessEngine
+    key = paramiko.RSAKey.generate(1024)
+    tmp = _kh_mktmp()
+    try:
+        path = os.path.join(tmp, "known_hosts")
+        exc = paramiko.BadHostKeyException("192.0.2.1", key, key)
+        client = _FakeHostKeyClient(connect_exc=exc)
+        eng = HeadlessEngine()
+        with _kh_env(path=path):
+            with pytest.raises(ValueError) as ei:
+                eng.ssh_connect(client, "192.0.2.1", 22, "admin", "pwd", timeout=1)
+        msg = str(ei.value)
+        assert "主机密钥" in msg and "forget" in msg and "192.0.2.1" in msg
+        assert client.loaded == path                      # 连接前加载了 known_hosts
+        assert client.saved is None                       # 连接失败 → 不写回
+        assert os.path.isfile(path)                       # 文件不存在时自动创建
+    finally:
+        _kh_clean(tmp)
+
+
+def test_ssh_connect_strict_hostkey_disabled_keeps_old_behavior():
+    """NETINSPECT_HOSTKEY_STRICT=0 → 不 load/不创建 known_hosts，BadHostKeyException
+    原样抛出（走旧逻辑，不转译）；显式 strict_hostkey=True 参数优先于环境变量。"""
+    paramiko = pytest.importorskip("paramiko")
+    from netinspect_service.engine import HeadlessEngine
+    key = paramiko.RSAKey.generate(1024)
+    exc = paramiko.BadHostKeyException("192.0.2.1", key, key)
+    tmp = _kh_mktmp()
+    try:
+        path = os.path.join(tmp, "known_hosts")
+        eng = HeadlessEngine()
+        client = _FakeHostKeyClient(connect_exc=exc)
+        with _kh_env(path=path, strict="0"):
+            with pytest.raises(paramiko.BadHostKeyException):
+                eng.ssh_connect(client, "192.0.2.1", 22, "admin", "pwd", timeout=1)
+            assert client.loaded is None                  # 未加载 known_hosts
+            assert not os.path.exists(path)              # 未创建文件
+            # 显式参数优先：strict_hostkey=True 仍走严格模式 → ValueError
+            client2 = _FakeHostKeyClient(connect_exc=exc)
+            with pytest.raises(ValueError):
+                eng.ssh_connect(client2, "192.0.2.1", 22, "admin", "pwd",
+                                timeout=1, strict_hostkey=True)
+            assert client2.loaded is not None
+    finally:
+        _kh_clean(tmp)
+
+
+def test_ssh_connect_strict_hostkey_saves_learned_keys_to_disk():
+    """严格模式成功路径：连接成功后 save_host_keys(path) 被调用且**真实落盘**
+    ——用 paramiko HostKeys.save 模拟 AutoAddPolicy 学到的新 key，再用
+    known_hosts_list 读回验证（HostKeys 手动验证落盘逻辑）。"""
+    paramiko = pytest.importorskip("paramiko")
+    from netinspect_service.engine import HeadlessEngine
+    tmp = _kh_mktmp()
+    try:
+        path = os.path.join(tmp, "known_hosts")
+
+        class _OkClient(_FakeHostKeyClient):
+            def connect(self, **kwargs):
+                self.connect_calls += 1
+                self._hk = paramiko.HostKeys()           # 模拟学到陌生主机的新 key
+                self._hk.add("192.0.2.9", "ssh-rsa", paramiko.RSAKey.generate(1024))
+
+            def save_host_keys(self, path):
+                self.saved = path
+                self._hk.save(path)                      # paramiko 真实落盘 API
+
+        eng = HeadlessEngine()
+        client = _OkClient()
+        with _kh_env(path=path):
+            eng.ssh_connect(client, "192.0.2.9", 22, "admin", "pwd", timeout=1)
+            assert client.saved == path
+            assert os.path.isfile(path)
+            rows = eng.known_hosts_list()                # 落盘后可读回
+        assert len(rows) == 1 and rows[0]["host"] == "192.0.2.9"
+        assert rows[0]["keytype"] == "ssh-rsa" and rows[0]["bits"] == 1024
+    finally:
+        _kh_clean(tmp)
+
+
+def test_cli_parser_known_hosts():
+    args = build_parser().parse_args(["known-hosts"])
+    assert args.cmd == "known-hosts" and args.forget == "" and args.path == ""
+    args = build_parser().parse_args(
+        ["known-hosts", "--forget", "192.0.2.1", "--path", "kh.txt"])
+    assert args.forget == "192.0.2.1" and args.path == "kh.txt"

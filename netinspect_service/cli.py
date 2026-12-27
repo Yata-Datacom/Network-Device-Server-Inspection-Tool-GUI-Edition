@@ -33,6 +33,8 @@ token 只放进 Authorization 请求头，不进 URL/日志/错误输出）。
     netinspect-cli probe dhcp / probe arp --ip 192.0.2.1 / probe vlan --target 192.0.2.2
     netinspect-cli security --devices devices.txt              # 安全核查（只读）
     netinspect-cli security --host 192.0.2.1 --user admin --password-env DEV_PASS
+    netinspect-cli known-hosts                                 # known_hosts 列表（本地，不连 daemon）
+    netinspect-cli known-hosts --forget 192.0.2.1              # 删除指定主机记录
     netinspect-cli reports
     netinspect-cli export --task t0001-ab12cd --format html --out report.html
     netinspect-cli --local run connectivity --devices devices.txt
@@ -595,6 +597,54 @@ def _cmd_ring(args, url: str, local) -> int:
     return 0 if st.get("state") == "ok" else 1
 
 
+def _cmd_known_hosts(args) -> int:
+    """known-hosts：本地 known_hosts 管理（不连 daemon、不需要 token）。
+
+    默认列出现有记录（主机/类型/位数/指纹，指纹为 MD5 格式）；--forget <host>
+    删除指定主机记录（精确匹配、忽略大小写；hashed |1|... 条目无法按主机名
+    匹配，原样保留并提示）；--path 覆盖文件路径（等价于设置环境变量
+    NETINSPECT_KNOWN_HOSTS）。出错中文 + 退出码 1。
+    """
+    if args.path:
+        os.environ["NETINSPECT_KNOWN_HOSTS"] = args.path
+    from .engine import HeadlessEngine
+    eng = HeadlessEngine()
+    try:
+        if args.forget:
+            info = eng.known_hosts_forget(args.forget)
+            if args.json:
+                print(json.dumps(info, ensure_ascii=False))
+            elif not info["existed"]:
+                print(f"known_hosts 文件不存在：{info['path']}（无记录可删）")
+            elif info["removed"] == 0:
+                print(f"未找到主机 {args.forget} 的记录：{info['path']}")
+            else:
+                print(f"已删除主机 {args.forget} 的 {info['removed']} 条记录：{info['path']}")
+            if info["ignored_hashed"] > 0:
+                print(f"提示：文件中有 {info['ignored_hashed']} 条 hashed（|1|...）"
+                      f"条目无法按主机名匹配，已原样保留")
+            return 0
+        rows = eng.known_hosts_list()
+        path = eng.known_hosts_path()
+        if args.json:
+            print(json.dumps({"path": path, "entries": rows}, ensure_ascii=False))
+        elif not rows:
+            print(f"known_hosts 为空：{path}")
+        else:
+            print(f"known_hosts：{path}（{len(rows)} 条）")
+            print(f"{'主机':<36}{'类型':<10}{'位数':<6}指纹（MD5）")
+            for r in rows:
+                print(f"{str(r.get('host', '')):<36}{str(r.get('keytype', '')):<10}"
+                      f"{str(r.get('bits', '')):<6}{r.get('fingerprint', '')}")
+        return 0
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"known-hosts 操作失败：{exc}", file=sys.stderr)
+        return 1
+
+
 def _print_ring_summary(result) -> None:
     """环路两轮采样结果：实际间隔 + 告警/故障统计 + 逐台两轮状态 + warnings。"""
     if not isinstance(result, dict) or result.get("kind") != "ring_online":
@@ -826,6 +876,15 @@ def build_parser() -> argparse.ArgumentParser:
                     choices=["core", "aggregation", "access"],
                     help="设备角色档（默认 aggregation）")
 
+    kh = sub.add_parser("known-hosts",
+                        help="known_hosts 管理（本地操作，不连 daemon、不需要 token）")
+    kh.add_argument("--forget", default="", metavar="HOST",
+                    help="删除指定主机的记录（首字段精确匹配、忽略大小写；"
+                         "hashed |1|... 条目无法按主机名匹配，原样保留）")
+    kh.add_argument("--path", default="",
+                    help="known_hosts 文件路径（缺省用环境变量 NETINSPECT_KNOWN_HOSTS，"
+                         "未设置则 ~/.ssh/known_hosts）")
+
     run = sub.add_parser("run", help="启动任务")
     run.add_argument("run_cmd", choices=sorted(_KIND_BY_CMD))
     run.add_argument("--devices", default="", help="清单文件路径或 JSON 设备列表（single 除外）")
@@ -849,6 +908,8 @@ def main(argv=None) -> int:
 
     if args.cmd == "status":
         return _cmd_status(args, url)
+    if args.cmd == "known-hosts":
+        return _cmd_known_hosts(args)
     if args.cmd == "gateways":
         return _cmd_simple(args, url, "/api/system/gateways")
     if args.cmd == "templates":

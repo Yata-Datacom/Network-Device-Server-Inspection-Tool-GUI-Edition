@@ -21,6 +21,7 @@ load_inspect_templates / normalize_devtype / DEFAULT_COMMANDS / 文件常量）
 from __future__ import annotations
 
 import os
+import tempfile
 import sys
 import threading
 import types
@@ -62,9 +63,45 @@ class HeadlessEngine:
     def create_client(self):
         return self.base.NetworkInspectGUI._create_ssh_client()
 
-    def ssh_connect(self, client, host, port, user, pwd, timeout=10):
-        return self.base.NetworkInspectGUI._ssh_connect(
-            None, client, host, port, user, pwd, timeout)
+    def ssh_connect(self, client, host, port, user, pwd, timeout=10,
+                    strict_hostkey=None):
+        """SSH 连接（默认启用严格主机密钥校验，P1 第七项）。
+
+        strict_hostkey=None → 按环境变量 NETINSPECT_HOSTKEY_STRICT 决定
+        （默认开启，仅显式 "0"/"false"/"no"/"off" 关闭）；显式传参优先。
+        严格模式：连接前确保 known_hosts 文件存在（目录 0700、文件 0600
+        空文件即可）→ client.load_host_keys(path) 后按现有逻辑连接
+        （v5 AutoAddPolicy + 已 load 的 host_keys：陌生主机接受并自动学习，
+        已记录主机密钥变化时 paramiko 抛 BadHostKeyException → 转译为中文
+        ValueError 提示）；连接成功后 client.save_host_keys(path) 把新学到的
+        密钥落盘。其它异常行为与现状一致（v5 老设备算法降级重试等原样保留）。
+        """
+        strict = self._hostkey_strict(strict_hostkey)
+        path = ""
+        paramiko = None
+        if strict:
+            paramiko = self._import_paramiko()
+            path = self.known_hosts_path()
+            self._ensure_known_hosts_file(path)
+            client.load_host_keys(path)
+        try:
+            result = self.base.NetworkInspectGUI._ssh_connect(
+                None, client, host, port, user, pwd, timeout)
+        except Exception as exc:
+            if strict and paramiko is not None \
+                    and isinstance(exc, paramiko.BadHostKeyException):
+                raise ValueError(
+                    f"主机 {host} 的 SSH 主机密钥与 known_hosts 记录不一致，"
+                    f"可能存在中间人风险或设备已更换；确认无误后可执行 "
+                    f"`netinspect-cli known-hosts forget {host}` 清除旧记录"
+                    f"（原始信息：{exc}）") from exc
+            raise
+        if strict:
+            try:
+                client.save_host_keys(path)   # 新学到的主机密钥必须落盘
+            except Exception:
+                pass                          # 落盘失败不影响已建立的连接
+        return result
 
     def run_commands(self, client, devtype, cmds, timeout=30, silence_rounds=20):
         """cmds: {标题: 命令}。self 位置传本对象——引擎只读 self.stop_event。"""
@@ -79,6 +116,159 @@ class HeadlessEngine:
             client.close()
         except Exception:
             pass
+
+    # ── known_hosts 管理（P1 第七项）────────────────────────────────────
+    # 约定（docs/LINUX_SERVICE.md §3 第七项）：
+    # - 路径：环境变量 NETINSPECT_KNOWN_HOSTS（非空）优先，否则
+    #   ~/.ssh/known_hosts；
+    # - 指纹为 MD5 格式（paramiko PKey.get_fingerprint() 默认，16 字节
+    #   摘要冒号分隔小写 hex）；
+    # - known_hosts 整文件解析失败（损坏）→ ValueError 中文提示（CLI 退出码
+    #   1），**不**静默返回空列表；文件不存在才返回 []。
+    # paramiko 一律函数内 import（禁止顶层 import），缺失时中文提示。
+    @staticmethod
+    def _import_paramiko():
+        try:
+            import paramiko
+        except ImportError as exc:
+            raise ValueError(
+                "未安装 paramiko，无法进行 known_hosts / SSH 主机密钥操作"
+                "（请先安装：pip install \"paramiko>=3.5,<4\"）") from exc
+        return paramiko
+
+    def known_hosts_path(self) -> str:
+        """known_hosts 文件路径：环境变量 NETINSPECT_KNOWN_HOSTS（非空则用），
+        否则 os.path.expanduser("~/.ssh/known_hosts")。"""
+        env = (os.environ.get("NETINSPECT_KNOWN_HOSTS") or "").strip()
+        if env:
+            return env
+        return os.path.expanduser("~/.ssh/known_hosts")
+
+    def known_hosts_list(self) -> list:
+        """解析 known_hosts → 记录列表（全部 JSON 可化）。
+
+        每条：{"host": 原样主机字段（含 hashed |1|...）, "keytype", "bits",
+        "fingerprint"}。文件不存在 → []；整文件解析失败（损坏）→ ValueError
+        中文（见上方约定）。坏行由 paramiko HostKeys 自行忽略（不崩）。
+        """
+        paramiko = self._import_paramiko()
+        path = self.known_hosts_path()
+        if not os.path.isfile(path):
+            return []
+        try:
+            host_keys = paramiko.HostKeys(path)
+        except Exception as exc:
+            raise ValueError(
+                f"known_hosts 文件无法解析（可能已损坏）：{path}（{exc}）") from exc
+        records = []
+        for host, entries in host_keys.items():
+            for keytype, key in entries.items():
+                records.append({"host": host, "keytype": keytype,
+                                "bits": key.get_bits() if hasattr(key, "get_bits") else None,
+                                "fingerprint": self._key_fingerprint(key)})
+        return records
+
+    @staticmethod
+    def _key_fingerprint(key) -> str:
+        """MD5 指纹（paramiko get_fingerprint() 默认）：冒号分隔小写 hex。"""
+        return ":".join(f"{b:02x}" for b in key.get_fingerprint())
+
+    def known_hosts_forget(self, host) -> dict:
+        """从 known_hosts 删除指定主机的记录（按行改写 + 原子写）。
+
+        匹配规则：每行首字段（hosts，可逗号分隔多主机）按逗号分割后与 host
+        精确匹配（忽略大小写）；首字段以 |1| 开头的 hashed 条目无法按主机名
+        匹配 → 原样保留并计入 ignored_hashed；注释/空行/其它主机行保留。
+        原子写：同目录临时文件 + os.replace，权限尽量 0600。
+        返回 {"path", "removed", "ignored_hashed", "existed"}（JSON 可化）；
+        文件不存在 → existed=False、removed=0。host 为空/仅空白/含空白 →
+        ValueError("主机名不能为空")。
+        """
+        host_n = (host or "").strip()
+        if not host_n or any(ch.isspace() for ch in host_n):
+            raise ValueError("主机名不能为空")
+        path = self.known_hosts_path()
+        result = {"path": path, "removed": 0, "ignored_hashed": 0, "existed": False}
+        if not os.path.isfile(path):
+            return result
+        result["existed"] = True
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+        kept: list = []
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                kept.append(line)                    # 注释/空行原样保留
+                continue
+            fields = stripped.split(None, 2)
+            host_field = fields[0]
+            if host_field.startswith("|1|"):
+                result["ignored_hashed"] += 1        # hashed 条目无法按主机名匹配
+                kept.append(line)
+                continue
+            hosts = [h for h in host_field.split(",") if h]
+            remain = [h for h in hosts if h.lower() != host_n.lower()]
+            if len(remain) == len(hosts):
+                kept.append(line)                    # 无匹配，保留原行
+                continue
+            result["removed"] += len(hosts) - len(remain)
+            if remain:                               # 多主机行只摘掉命中的那个
+                kept.append(" ".join([",".join(remain)] + fields[1:]))
+            # 整行主机全部命中 → 丢弃该行
+        self._atomic_write_lines(path, kept)
+        return result
+
+    @staticmethod
+    def _atomic_write_lines(path: str, lines: list) -> None:
+        """原子写：同目录临时文件写入后 os.replace；权限尽量 0600
+        （Windows 上 chmod 作用有限，失败忽略）。"""
+        directory = os.path.dirname(os.path.abspath(path))
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".known_hosts-", suffix=".tmp",
+                                   dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("\n".join(lines) + ("\n" if lines else ""))
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _hostkey_strict(self, override=None) -> bool:
+        """严格主机密钥校验开关：显式参数优先；否则环境变量
+        NETINSPECT_HOSTKEY_STRICT（默认开启，仅显式 0/false/no/off，
+        忽略大小写与首尾空白，才关闭）。"""
+        if override is not None:
+            return bool(override)
+        raw = os.environ.get("NETINSPECT_HOSTKEY_STRICT")
+        if raw is None:
+            return True
+        return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+    def _ensure_known_hosts_file(self, path: str) -> None:
+        """严格模式前置：确保 known_hosts 文件存在（目录 0700、文件 0600
+        空文件即可）；权限设置失败（如 Windows 受限）忽略。"""
+        directory = os.path.dirname(os.path.abspath(path))
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+            try:
+                os.chmod(directory, 0o700)
+            except OSError:
+                pass
+        if not os.path.isfile(path):
+            with open(path, "w", encoding="utf-8"):
+                pass
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
 
     def friendly_error(self, exc) -> str:
         return self.base.NetworkInspectGUI._friendly_conn_error(exc)

@@ -9,6 +9,29 @@
 
 ### Added
 
+- **known_hosts 管理 + SSH 严格主机密钥校验（netinspect_service，P1 第七项）**：
+  不新增 HTTP 路由；CLI 子命令为本地操作（不需要 daemon/token）。
+  `engine.py` 新增 `known_hosts_path()`（环境变量 `NETINSPECT_KNOWN_HOSTS`
+  非空则用，否则 `~/.ssh/known_hosts`）、`known_hosts_list()`（paramiko
+  `HostKeys` 解析 → `{"host"（原样，含 hashed |1|...）, "keytype", "bits",
+  "fingerprint"}`，指纹为 MD5 格式；文件不存在 → `[]`；整文件解析失败 →
+  ValueError 中文、CLI 退出码 1，不静默返回空列表）、`known_hosts_forget(host)`
+  （按行改写：首字段逗号分割后精确匹配、忽略大小写；注释/空行/其它主机行保留；
+  hashed `|1|` 条目原样保留并计入 `ignored_hashed`；原子写＝同目录 tmp +
+  `os.replace`、权限尽量 0600；host 空/仅空白/含空白 → ValueError「主机名
+  不能为空」）。`ssh_connect` 新增 `strict_hostkey` 参数并**默认开启**：
+  连接前确保 known_hosts 存在（目录 0700、文件 0600 空文件）→ `load_host_keys`
+  后按现有逻辑连接（v5 AutoAddPolicy 配合已 load 的 host_keys：陌生主机接受
+  并自动学习，连接成功后 `save_host_keys` 把新密钥落盘；已记录主机密钥变化 →
+  `BadHostKeyException` 转译为中文 ValueError，含 `netinspect-cli known-hosts
+  forget <host>` 处置指引）；其它异常行为与现状一致。关闭方式：环境变量
+  `NETINSPECT_HOSTKEY_STRICT` 显式 `0`/`false`/`no`/`off` 或显式
+  `strict_hostkey=False`；现有各 runner 不改签名即自动享受严格模式。
+  CLI 新增 `known-hosts` 子命令（默认表格列出主机/类型/位数/指纹，空文件提示
+  「known_hosts 为空」+ 路径；`--forget <host>` / `--json` / `--path`；出错中文
+  + 退出码 1）。`tests/test_service.py` 增补 9 个用例（不依赖 tmp_path fixture、
+  paramiko 缺失自动跳过；含假 client BadHostKeyException 转译、
+  `NETINSPECT_HOSTKEY_STRICT=0` 旧行为、paramiko HostKeys 真实落盘读回）。
 - **环路告警·在线两轮采样（netinspectd，P1 第六项）**：新增任务类型
   `ring_online`（不新增 HTTP 路由，复用 `POST /api/tasks`，token 鉴权与 SSE
   进度/取消端点自动覆盖）。同一批设备跑两轮相同命令集（默认间隔 30 分钟，
