@@ -1042,6 +1042,245 @@ def make_probe_runner(engine):
     return run
 
 
+# ── 运行器：环路告警·在线两轮采样（P1；契约 §4 #12） ─────────────────────────
+# 同一批设备跑两轮相同命令集（默认间隔 30 分钟，按**实际耗时**记录并展示），
+# 解析/判定 100% 经 engine.py 懒加载透传 v5 ring_parsers / ring_analyze /
+# ring_rules——服务层零复制规则。采样串行（不实现 workers）；单台异常只记
+# 设备级错误/warning，不中断整个任务。结果不含 samples1/samples2 全量（体积大）。
+
+_RING_DEVICE_CLASSES = ("core", "aggregation", "access")
+
+
+def _ring_interval_text(sec: float) -> str:
+    """间隔秒数 → 人话文本（x 小时 y 分 z 秒 / x 分 y 秒 / z 秒）。
+    契约要求按**实际耗时**展示，不用配置的 30 分钟写死。"""
+    sec = max(0, int(round(sec or 0)))
+    hours, rem = divmod(sec, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours} 小时 {minutes} 分 {secs} 秒"
+    if minutes:
+        return f"{minutes} 分 {secs} 秒"
+    return f"{secs} 秒"
+
+
+def make_ring_online_runner(engine):
+    """环路告警·在线两轮采样（契约 §4 #12）：⏻ 长任务、✂ 可取消。
+
+    params：
+    - devices：DeviceEntry 列表或 {path: 清单}（复用 resolve_devices；空 → ValueError）；
+    - commands：可选 list[str] 或 {标题: 命令}（显式传空 → ValueError；缺省按
+      设备类型取 engine.ring_commands(devtype)，命令集为空（如 linux）→ 跳过该台并记 warning）；
+    - interval_seconds：两轮间隔秒 0..86400，默认 1800（0 = 立即第二轮，测试用）；
+      也接受 interval_minutes 别名（interval_seconds 优先）；非法 → ValueError 中文；
+    - rules / criteria：勾选判据 id 列表，缺省 engine.ring_default_enabled()；
+      未知 id 忽略并计入 warnings（全部无效 → ValueError 中文）；
+    - device_class：core/aggregation/access，默认 aggregation；非法 → ValueError 中文。
+
+    流程（与 v5 ring_panel._work_online 对齐，但采样串行）：第 1 轮逐台采样
+    （单台异常只记 error）→ 等待间隔（≤1s 分片 sleep，片间检查 stop_event 并
+    emit 剩余秒数进度）→ 第 2 轮采样 → 解析（空输出 dict 也照 v5 解析）→
+    analyze_samples(两轮差分, 实际间隔) → 汇总 result。实际间隔
+    actual = max(1.0, 第2轮开始时刻 - 第1轮开始时刻)。
+    取消：采样逐台检查、等待阶段每片检查；取消即返回 {"cancelled": True, ...}
+    （manager 置 state=cancelled）。
+    """
+
+    def run(task: TaskState, params: dict, emit) -> dict:
+        # ── 参数校验全部在采样启动前完成（ValueError → 任务 failed） ──
+        devices, notes = resolve_devices(engine, params)
+        if not devices:
+            raise ValueError("设备列表为空：params.devices 至少需要一台设备")
+        # interval_seconds 优先；interval_minutes 别名（分 → 秒后统一校验）
+        if params.get("interval_seconds") is not None:
+            cfg = _probe_float(params.get("interval_seconds"), "interval_seconds",
+                               0.0, 86400.0)
+        elif params.get("interval_minutes") is not None:
+            cfg = _probe_float(params.get("interval_minutes"), "interval_minutes",
+                               0.0, 1440.0) * 60.0
+        else:
+            cfg = 1800.0
+        device_class = str(params.get("device_class") or "aggregation").strip().lower()
+        if device_class not in _RING_DEVICE_CLASSES:
+            raise ValueError(f"device_class 非法: {params.get('device_class')!r}"
+                             f"（支持: {' / '.join(_RING_DEVICE_CLASSES)}）")
+        # commands：显式传入（含空列表/空字典）→ 校验；缺省 → 按设备类型
+        cmds_global = None
+        if params.get("commands") is not None:
+            cmds_global = _normalize_commands(params.get("commands"))
+            if not cmds_global:
+                raise ValueError("commands 不能为空（缺省时按设备类型使用默认命令集）")
+        # rules / criteria：未知 id 忽略并计 warning；全部无效 → ValueError
+        warnings: List[str] = []
+        if notes:
+            warnings.append(notes)
+        raw_rules = params.get("rules")
+        if raw_rules is None:
+            raw_rules = params.get("criteria")
+        if raw_rules is None:
+            ids = list(engine.ring_default_enabled())
+        else:
+            if not isinstance(raw_rules, list):
+                raise ValueError("rules/criteria 必须是规则 id 列表")
+            available = engine.ring_available_rules()
+            ids, unknown = [], []
+            for rid in raw_rules:
+                key = str(rid or "").strip()
+                if key in available:
+                    if key not in ids:
+                        ids.append(key)
+                else:
+                    unknown.append(key)
+            if unknown:
+                warnings.append(f"忽略未知判据 id: {', '.join(unknown)}")
+            if not ids:
+                raise ValueError(f"rules/criteria 全部无效（可用判据 id: "
+                                 f"{', '.join(sorted(available))}）")
+
+        task.progress["total"] = len(devices) * 2
+        emit("task", "running",
+             detail=f"开始环路在线两轮采样 · {len(devices)} 台 · "
+                    f"间隔 {cfg:g} 秒 · 判据 {len(ids)} 项{notes}")
+        rows: Dict[str, dict] = {}
+        for d in devices:
+            rows[d["host"]] = {"devtype": str(engine.normalize_devtype(d.get("devtype"))).lower(),
+                               "round1_ok": False, "round2_ok": False, "errors": []}
+
+        def device_rows_snapshot() -> List[dict]:
+            return [{"host": d["host"], "devtype": rows[d["host"]]["devtype"],
+                     "device_class": device_class,
+                     "round1_ok": rows[d["host"]]["round1_ok"],
+                     "round2_ok": rows[d["host"]]["round2_ok"],
+                     "error": "; ".join(rows[d["host"]]["errors"]) or None}
+                    for d in devices]
+
+        def cancel_result() -> dict:
+            return {"kind": "ring_online", "two_round": True, "cancelled": True,
+                    "configured_interval_seconds": cfg,
+                    "warnings": warnings, "devices": device_rows_snapshot()}
+
+        def sample_round(round_no: int):
+            """一轮串行采样 → {host: 命令输出 dict}；中途取消返回 None。"""
+            raw: Dict[str, dict] = {}
+            for d in devices:
+                if task.stop_event.is_set():
+                    return None
+                host = d["host"]
+                row = rows[host]
+                devtype = row["devtype"]
+                user, pwd = d.get("user", ""), d.get("password", "")
+                task.progress["current"] = f"第 {round_no} 轮 · {host}"
+                cmd_map = (cmds_global if cmds_global is not None
+                           else {c: c for c in engine.ring_commands(devtype)})
+                if not cmd_map:
+                    # 设备类型没有命令集（如 linux）→ 整台跳过、不建连接
+                    if round_no == 1:
+                        warnings.append(f"{host}: 设备类型 {devtype} 无采样命令，跳过")
+                        row["errors"].append("跳过（设备类型无采样命令集）")
+                    emit("device", _device_state("跳过"), device=host,
+                         detail=f"第 {round_no} 轮: 跳过（无采样命令）",
+                         payload={"host": host, "round": round_no, "ok": False,
+                                  "error": "无采样命令"})
+                    task.progress["done"] += 1
+                    continue
+                task.progress["done"] += 1
+                client = engine.create_client()
+                ok, err = True, None
+                try:
+                    engine.ssh_connect(client, host, 22, user, pwd, timeout=10)
+                    outs = engine.run_commands(client, devtype, dict(cmd_map), timeout=30)
+                    raw[host] = outs or {}
+                except Exception as exc:
+                    ok = False
+                    err = engine.friendly_error(exc)[:200]
+                    row["errors"].append(f"第 {round_no} 轮: {err}")
+                    warnings.append(f"{host} 第 {round_no} 轮采样失败: {err}")
+                    raw[host] = {}          # 照 v5 做法：空输出 dict 也照样解析
+                finally:
+                    engine.close_client(client)
+                if ok:
+                    row[f"round{round_no}_ok"] = True
+                emit("device", "ok" if ok else "failed", device=host,
+                     detail=(f"第 {round_no} 轮采样成功" if ok
+                             else f"第 {round_no} 轮采样失败: {err}"),
+                     payload={"host": host, "round": round_no, "ok": ok, "error": err})
+            return raw
+
+        # ── 第 1 轮 ──
+        t1 = time.time()
+        raw1 = sample_round(1)
+        if raw1 is None:
+            emit("task", "cancelled", detail="已取消（第 1 轮采样中断）")
+            return cancel_result()
+        # ── 等待间隔：≤1s 分片 sleep，每片检查取消并 emit 剩余秒数 ──
+        wait_until = t1 + cfg
+        while not task.stop_event.is_set():
+            now = time.time()
+            if now >= wait_until:
+                break
+            emit("log", detail=f"等待第 2 轮（剩余约 {wait_until - now:.0f} 秒）")
+            time.sleep(min(1.0, wait_until - now))
+        if task.stop_event.is_set():
+            emit("task", "cancelled", detail="已取消（等待第 2 轮期间）")
+            return cancel_result()
+        # ── 第 2 轮 ──
+        t2 = time.time()
+        raw2 = sample_round(2)
+        if raw2 is None:
+            emit("task", "cancelled", detail="已取消（第 2 轮采样中断）")
+            return cancel_result()
+        # 契约：采样间隔按**实际耗时**记录并展示（两轮开始时刻差，最小 1.0 秒）
+        actual = max(1.0, t2 - t1)
+
+        # ── 解析（跳过无命令集的设备；空输出 dict 也照 v5 解析） ──
+        task.progress["current"] = "解析并判定…"
+        emit("task", "running",
+             detail=f"两轮采样完成（实际间隔 {actual:.1f} 秒），开始解析判定")
+        s1: Dict[str, dict] = {}
+        s2: Dict[str, dict] = {}
+        for d in devices:
+            host = d["host"]
+            if host not in raw1:
+                continue
+            devtype = rows[host]["devtype"]
+            s1[host] = engine.ring_parse_sample(raw1.get(host, {}), device=host,
+                                                vendor=devtype, ts=0.0,
+                                                device_class=device_class)
+            s2[host] = engine.ring_parse_sample(raw2.get(host, {}), device=host,
+                                                vendor=devtype, ts=actual,
+                                                device_class=device_class)
+
+        def _tick(msg, cur, total):
+            task.progress["current"] = msg
+            emit("log", detail=f"{msg} ({cur}/{total})")
+
+        res = engine.ring_analyze(s1, s2, rules=None, enabled=ids,
+                                  device_class=device_class, interval_seconds=actual,
+                                  progress=_tick)
+        summary = dict(res.get("summary") or {})
+        summary["interval_seconds"] = actual
+        # 与 actual 不一致时覆盖为按实际耗时生成的人话文本（契约：不写死 30 分钟）
+        summary["interval_text"] = _ring_interval_text(actual)
+        task.progress["done"] = task.progress["total"]
+        emit("task", "ok",
+             detail=f"环路两轮采样完成 · 实际间隔 {summary['interval_text']} · "
+                    f"告警 {summary.get('total', 0)} 条 · 故障 {summary.get('faults_total', 0)} 个")
+        return {
+            "kind": "ring_online",
+            "two_round": True,
+            "interval_seconds": actual,
+            "configured_interval_seconds": cfg,
+            "interval_text": summary["interval_text"],
+            "summary": summary,
+            "alerts": res.get("alerts", []),
+            "faults": res.get("faults", []),
+            "warnings": warnings + list(res.get("warnings") or []),
+            "devices": device_rows_snapshot(),
+        }
+
+    return run
+
+
 # ── 管理器装配 ────────────────────────────────────────────────────────────
 
 def build_manager(engine=None) -> TaskManager:
@@ -1057,6 +1296,7 @@ def build_manager(engine=None) -> TaskManager:
     mgr.register("traffic_recv", make_traffic_recv_runner(engine))
     mgr.register("security_check", make_security_check_runner(engine))
     mgr.register("probe", make_probe_runner(engine))
+    mgr.register("ring_online", make_ring_online_runner(engine))
     return mgr
 
 

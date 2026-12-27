@@ -1954,3 +1954,237 @@ def test_cli_parser_probe():
     assert args.probe_type == "arp" and args.ip == "192.0.2.1" and args.repeat == 5
     args = build_parser().parse_args(["probe", "dhcp"])
     assert args.probe_type == "dhcp" and args.timeout is None
+
+
+# ── 12. 环路告警·在线两轮采样（ring_online，P1；契约 §4 #12） ─────────────────
+# FakeRingEngine 注入命令集/轮次输出/连接失败，解析与判定委托真实 v5
+# ring_parsers / ring_analyze（与 security 用例同思路），绝不真连 SSH、
+# 不落盘（数据目录用固定相对路径，规避 Windows 受限沙箱下 tmp_path 被拒）。
+
+
+class FakeRingEngine(FakeEngine):
+    """环路在线采样测试引擎：ring_commands 返回受控命令集（linux 为空集），
+    run_commands 记录收到的命令并按 ring_text 回显（缺省空串）；
+    fail_once 中的主机**首次** ssh_connect 抛 ConnectionRefusedError（模拟
+    第 1 轮连接失败、第 2 轮恢复）；解析/判定接缝委托真实 v5 模块。"""
+
+    def __init__(self, *args, ring_cmds=None, fail_once=None, ring_text=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ring_cmds = ring_cmds if ring_cmds is not None else {
+            "huawei": ["display stp", "display interface brief"], "linux": []}
+        self.fail_once = set(fail_once or ())
+        self.ring_text = ring_text or {}
+        self.received_cmds = []            # [(devtype, {标题: 命令})]
+
+    def ring_commands(self, devtype):
+        return list(self.ring_cmds.get(str(devtype or "").lower(), []))
+
+    def ssh_connect(self, client, host, port, user, pwd, timeout=10):
+        if host in self.fail_once:
+            self.fail_once.discard(host)
+            raise ConnectionRefusedError("Connection refused")
+        return super().ssh_connect(client, host, port, user, pwd, timeout)
+
+    def run_commands(self, client, devtype, cmds, timeout=30, silence_rounds=20):
+        self.received_cmds.append((devtype, dict(cmds)))
+        return {title: self.ring_text.get(title, "") for title in cmds}
+
+    # 解析/判定接缝：委托真实 v5（规则不复制，测的是真实链路）
+    def _v5(self):
+        v5_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "v5")
+        if v5_dir not in sys.path:
+            sys.path.insert(0, v5_dir)
+        import ring_analyze
+        import ring_parsers
+        return ring_analyze, ring_parsers
+
+    def ring_parse_sample(self, outputs, device, vendor, ts, device_class):
+        _ra, rp = self._v5()
+        return rp.parse_device_sample(outputs, device=device, vendor=vendor,
+                                      ts=ts, device_class=device_class)
+
+    def ring_analyze(self, s1, s2, rules=None, enabled=None, device_class="aggregation",
+                     interval_seconds=None, progress=None):
+        ra, rp = self._v5()
+        return ra.analyze_samples(s1, s2, rules=rules if rules is not None else rp.load_rules(),
+                                  enabled=enabled, device_class=device_class,
+                                  interval_seconds=interval_seconds, progress=progress)
+
+    def ring_available_rules(self):
+        return self._v5()[0].available_rules()
+
+    def ring_default_enabled(self):
+        ra = self._v5()[0]
+        return ra.default_enabled(ra.available_rules())
+
+
+def test_ring_online_two_round_success():
+    """两轮成功：interval_seconds=0 → 实际间隔取实测值（≥1.0 秒）；
+    two_round True；alerts/faults/warnings 均为 list；每台 round1/2 均 ok；
+    result 不含 samples1/samples2 全量（体积控制）。"""
+    eng = FakeRingEngine(_PROBE_DATA_DIR)
+    mgr = build_manager(eng)
+    task = mgr.start("ring_online", {
+        "devices": [{"host": "192.0.2.1", "devtype": "huawei"},
+                    {"host": "192.0.2.2", "devtype": "huawei"}],
+        "interval_seconds": 0})
+    done = _wait_task(mgr, task.id, timeout=30)
+    assert done.state == "ok"
+    res = done.result
+    assert res["kind"] == "ring_online" and res["two_round"] is True
+    assert res["interval_seconds"] >= 1.0            # 0 间隔 → 实测值，最小 1.0
+    assert res["configured_interval_seconds"] == 0
+    assert res["interval_text"]                      # 按实际耗时生成的人话文本
+    assert "30 分" not in res["interval_text"]       # 不写死 30 分钟
+    assert isinstance(res["alerts"], list) and isinstance(res["faults"], list)
+    assert isinstance(res["warnings"], list)
+    assert "samples1" not in res and "samples2" not in res
+    assert len(res["devices"]) == 2
+    for row in res["devices"]:
+        assert row["round1_ok"] and row["round2_ok"]
+        assert row["device_class"] == "aggregation" and row["error"] is None
+    assert len(eng.received_cmds) == 4              # 2 台 × 2 轮各采样一次
+    assert eng.closed == 4                          # 通道必关
+    assert any(e.kind == "task" and e.state == "ok" for e in done.events)
+
+
+def test_ring_online_linux_device_skipped_with_warning():
+    """设备命令集为空（devtype linux）→ 跳过 + warning，不建连接，任务仍 ok。"""
+    eng = FakeRingEngine(_PROBE_DATA_DIR)
+    mgr = build_manager(eng)
+    done = _wait_task(mgr, mgr.start("ring_online", {
+        "devices": [{"host": "192.0.2.3", "devtype": "linux"},
+                    {"host": "192.0.2.1", "devtype": "huawei"}],
+        "interval_seconds": 0}).id, timeout=30)
+    assert done.state == "ok"
+    by_host = {r["host"]: r for r in done.result["devices"]}
+    assert by_host["192.0.2.3"]["round1_ok"] is False
+    assert by_host["192.0.2.3"]["round2_ok"] is False
+    assert "跳过" in (by_host["192.0.2.3"]["error"] or "")
+    assert by_host["192.0.2.1"]["round1_ok"] and by_host["192.0.2.1"]["round2_ok"]
+    assert any("192.0.2.3" in w and "跳过" in w for w in done.result["warnings"])
+    assert len(eng.received_cmds) == 2              # 只有 huawei 下发了命令
+    assert all(dt == "huawei" for dt, _c in eng.received_cmds)   # linux 从未建连接
+    assert eng.closed == 2                          # 仅 huawei 两轮各连一次
+
+
+def test_ring_online_ssh_failure_recorded_others_continue():
+    """首轮 SSH 抛异常 → 该设备 error 记入 devices/warnings，其他设备继续。"""
+    eng = FakeRingEngine(_PROBE_DATA_DIR, fail_once={"192.0.2.1"})
+    mgr = build_manager(eng)
+    done = _wait_task(mgr, mgr.start("ring_online", {
+        "devices": [{"host": "192.0.2.1", "devtype": "huawei"},
+                    {"host": "192.0.2.2", "devtype": "huawei"}],
+        "interval_seconds": 0}).id, timeout=30)
+    assert done.state == "ok"                       # 个别设备失败属正常业务结果
+    by_host = {r["host"]: r for r in done.result["devices"]}
+    assert by_host["192.0.2.1"]["round1_ok"] is False
+    assert "Connection refused" in (by_host["192.0.2.1"]["error"] or "")
+    assert by_host["192.0.2.2"]["round1_ok"] and by_host["192.0.2.2"]["round2_ok"]
+    assert any("192.0.2.1" in w for w in done.result["warnings"])
+    assert eng.closed == 4                          # 两台设备两轮通道都关
+
+
+def test_ring_online_cancel_during_wait():
+    """取消：等待阶段（interval 5s）cancel → state cancelled、快速结束、
+    result 带 cancelled 标记。"""
+    eng = FakeRingEngine(_PROBE_DATA_DIR)
+    mgr = build_manager(eng)
+    task = mgr.start("ring_online", {
+        "devices": [{"host": "192.0.2.1", "devtype": "huawei"}],
+        "interval_seconds": 5})
+    deadline = time.time() + 10
+    evs = []
+    while time.time() < deadline:                   # 等第 1 轮采样完成（进入等待阶段）
+        evs = [e for e in list(task.events)
+               if e.kind == "device" and (e.payload or {}).get("round") == 1]
+        if evs:
+            break
+        time.sleep(0.05)
+    assert evs, "未产生第 1 轮采样事件"
+    mgr.cancel(task.id)
+    t_cancel = time.time()
+    done = _wait_task(mgr, task.id, timeout=10)
+    assert done.state == "cancelled"
+    assert (done.result or {}).get("cancelled") is True
+    assert done.ended_at - t_cancel < 3             # 等待按 ≤1s 分片，取消后快速退出
+
+
+def test_ring_online_param_validation_failed_tasks():
+    """参数校验：非法 interval_seconds / device_class / 空 devices /
+    空 commands / rules 非列表 → failed + 中文 error（无 traceback）。"""
+    eng = FakeRingEngine(_PROBE_DATA_DIR)
+    mgr = build_manager(eng)
+    device = {"host": "192.0.2.1", "devtype": "huawei"}
+    for bad in ({"interval_seconds": -1}, {"interval_seconds": "abc"},
+                {"interval_seconds": 90000}, {"device_class": "edge"},
+                {"commands": []}, {"devices": []}, {"rules": "D1"}):
+        done = _wait_task(mgr, mgr.start("ring_online", dict({"devices": [device]}, **bad)).id)
+        assert done.state == "failed", bad
+        assert done.error and "Traceback" not in done.error, bad
+    done = _wait_task(mgr, mgr.start("ring_online", {
+        "devices": [device], "interval_seconds": -1}).id)
+    assert "interval_seconds" in done.error         # 错误指向具体字段
+    done = _wait_task(mgr, mgr.start("ring_online", {"devices": []}).id)
+    assert "设备" in done.error                     # 空设备列表 → 中文错误
+
+
+def test_ring_online_interval_minutes_alias_and_rules_selection():
+    """interval_minutes 别名生效（0 → 立即第二轮）；criteria 别名与
+    未知判据 id：忽略 + 计入 warnings，全部无效 → failed。"""
+    eng = FakeRingEngine(_PROBE_DATA_DIR)
+    mgr = build_manager(eng)
+    device = {"host": "192.0.2.1", "devtype": "huawei"}
+    done = _wait_task(mgr, mgr.start("ring_online", {
+        "devices": [device], "interval_minutes": 0}).id, timeout=30)
+    assert done.state == "ok"
+    assert done.result["configured_interval_seconds"] == 0
+    # 未知 id 忽略并计入 warnings；已知 id（criteria 别名）正常生效
+    done = _wait_task(mgr, mgr.start("ring_online", {
+        "devices": [device], "interval_seconds": 0,
+        "criteria": ["D1", "bogus_rule"]}).id, timeout=30)
+    assert done.state == "ok"
+    assert any("bogus_rule" in w for w in done.result["warnings"])
+    assert done.result["summary"]["rules_enabled"] == ["D1"]
+    # 全部无效 → failed + 中文（列出可用判据 id）
+    done = _wait_task(mgr, mgr.start("ring_online", {
+        "devices": [device], "interval_seconds": 0,
+        "rules": ["bogus_rule"]}).id)
+    assert done.state == "failed" and "rules" in done.error
+    assert "D1" in done.error
+
+
+def test_engine_ring_passthrough():
+    """engine.py 懒加载透传：RING_COMMANDS（含 linux 空集）、
+    available_rules/default_enabled（D8/D9 默认关）、parse_sample、analyze_samples。"""
+    from netinspect_service.engine import HeadlessEngine
+    eng = HeadlessEngine()
+    huawei_cmds = eng.ring_commands("huawei")
+    assert "display stp" in huawei_cmds and "display interface brief" in huawei_cmds
+    assert eng.ring_commands("linux") == []          # linux 无命令集（runner 跳过）
+    assert eng.ring_commands("nosuchvendor") == []
+    meta = eng.ring_available_rules()
+    assert isinstance(meta, dict) and meta
+    assert "D1" in meta and "D7" in meta
+    enabled = eng.ring_default_enabled()
+    assert enabled and "D8" not in enabled and "D9" not in enabled
+    sample = eng.ring_parse_sample({}, device="192.0.2.1", vendor="huawei",
+                                   ts=0.0, device_class="core")
+    assert sample["device"] == "192.0.2.1" and sample["interfaces"] == []
+    res = eng.ring_analyze({"d": sample}, {"d": sample}, enabled=enabled,
+                           device_class="core", interval_seconds=65.0)
+    assert res["summary"]["two_round"] is True
+    assert res["summary"]["interval_seconds"] == 65.0
+    assert res["summary"]["interval_text"]           # 间隔文本按传入值生成，不写死
+
+
+def test_cli_parser_ring():
+    args = build_parser().parse_args(
+        ["ring", "--ring-devfile", "devices.txt", "--interval-seconds", "60",
+         "--rules", "D1,D5", "--device-class", "core"])
+    assert args.cmd == "ring" and args.ring_devfile == "devices.txt"
+    assert args.interval_seconds == 60 and args.rules == "D1,D5"
+    assert args.device_class == "core"
+    args = build_parser().parse_args(["ring", "--ring-devfile", "devices.txt"])
+    assert args.interval_seconds == 1800.0 and args.device_class == "aggregation"
+    assert args.rules == ""

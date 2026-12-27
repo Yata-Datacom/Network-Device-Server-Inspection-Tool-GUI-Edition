@@ -5,6 +5,30 @@
 
 > 3.x 及更早版本早于本 CHANGELOG 建立，详见 git 提交历史与 Releases 页。
 
+## [Unreleased]
+
+### Added
+
+- **环路告警·在线两轮采样（netinspectd，P1 第六项）**：新增任务类型
+  `ring_online`（不新增 HTTP 路由，复用 `POST /api/tasks`，token 鉴权与 SSE
+  进度/取消端点自动覆盖）。同一批设备跑两轮相同命令集（默认间隔 30 分钟，
+  **按实际耗时记录并展示**，契约 §4 #12）：解析/判定 100% 经 `engine.py`
+  懒加载透传 v5 `ring_panel.RING_COMMANDS` / `ring_parsers.parse_device_sample`
+  / `ring_analyze.analyze_samples`——规则/解析零复制；`ring_panel` 顶层
+  import tkinter，无头环境导入失败时回退用 ast 从源码读 `RING_COMMANDS`
+  字面量（不执行模块代码）。采样串行（不实现 workers）；命令集为空的设备
+  类型（如 linux）跳过并记 warning；单台异常只记设备级错误不中断任务；
+  params 支持 `commands`（列表/字典，缺省按设备类型）、`interval_seconds`
+  （0..86400，默认 1800，0=立即第二轮；`interval_minutes` 别名）、
+  `rules`/`criteria` 判据勾选（缺省 `ring_default_enabled()`，未知 id 忽略
+  并计入 warnings、全部无效 → ValueError 中文）、`device_class`
+  （core/aggregation/access，非法 → ValueError 中文）；等待阶段 ≤1s 分片
+  sleep、片间检查取消并 emit 剩余秒数进度，取消 → `cancelled`；result 带
+  `interval_seconds`/`interval_text`/`summary`/`alerts`/`faults`/`devices`，
+  不含 samples1/samples2 全量（体积控制）。CLI `ring` 子命令
+  （`--ring-devfile` 必需 / `--interval-seconds` / `--rules` /
+  `--device-class`；SSH 固定 22 端口）。
+
 ## [6.5.0] - 2026-12-27
 
 ### Added

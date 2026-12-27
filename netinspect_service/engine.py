@@ -136,6 +136,75 @@ class HeadlessEngine:
         """v5 judge_security_item(devtype, item, outputs) → (status, detail, advice)。"""
         return self.base.judge_security_item(devtype, item, outputs)
 
+    # ── 环路告警·在线两轮采样透传（契约 §4 #12；解析/判定/命令表 100% 在 v5） ──
+    # ⚠ ring_panel.py 顶层 import tkinter：无头 Linux 服务器上可能没装 tkinter
+    # → ring_commands 先尝试直接 import，失败时回退为用 ast 从 ring_panel.py
+    # 源码里读 RING_COMMANDS 字面量（不执行模块代码），保证任何平台都能拿到
+    # 默认命令集（RING_COMMANDS 是纯字面量字典，ast.literal_eval 可安全求值）。
+    def _ensure_v5_path(self) -> None:
+        for p in (_V5_DIR, _REPO_ROOT):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+
+    def ring_commands(self, devtype) -> list:
+        """devtype 的默认采样命令集 list[str]（v5 ring_panel.RING_COMMANDS）。
+        表外类型（含 linux 的空集）返回 []——由 runner 跳过该台并记 warning。"""
+        self._ensure_v5_path()
+        try:
+            import ring_panel
+            table = ring_panel.RING_COMMANDS
+        except Exception:          # 无 tkinter / ring_panel 依赖缺失 → 源码回退
+            table = self._ring_commands_from_source()
+        return list(table.get(str(devtype or "").lower(), []))
+
+    @staticmethod
+    def _ring_commands_from_source() -> dict:
+        """回退路径：ast 解析 v5/ring_panel.py 源码取 RING_COMMANDS 字面量。"""
+        import ast
+        try:
+            with open(os.path.join(_V5_DIR, "ring_panel.py"), encoding="utf-8") as fh:
+                tree = ast.parse(fh.read())
+        except OSError:
+            return {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "RING_COMMANDS"
+                    for t in node.targets):
+                try:
+                    return ast.literal_eval(node.value)
+                except ValueError:
+                    return {}
+        return {}
+
+    def ring_parse_sample(self, outputs, device, vendor, ts, device_class):
+        """v5 ring_parsers.parse_device_sample 透传（命令输出 dict → 引擎 sample）。"""
+        self._ensure_v5_path()
+        import ring_parsers
+        return ring_parsers.parse_device_sample(
+            outputs, device=device, vendor=vendor, ts=ts, device_class=device_class)
+
+    def ring_analyze(self, s1, s2, rules=None, enabled=None,
+                     device_class="aggregation", interval_seconds=None, progress=None):
+        """v5 ring_analyze.analyze_samples 透传（两轮差分判定）。
+        rules=None → analyze_samples 内部回退 ring_parsers.load_rules()。"""
+        self._ensure_v5_path()
+        import ring_analyze
+        return ring_analyze.analyze_samples(
+            s1, s2, rules=rules, enabled=enabled, device_class=device_class,
+            interval_seconds=interval_seconds, progress=progress)
+
+    def ring_available_rules(self) -> dict:
+        """v5 ring_analyze.available_rules：{规则号: 描述}（按引擎能力动态算）。"""
+        self._ensure_v5_path()
+        import ring_analyze
+        return ring_analyze.available_rules()
+
+    def ring_default_enabled(self) -> list:
+        """v5 ring_analyze.default_enabled(available_rules())：基础项全开，D8/D9 默认关。"""
+        self._ensure_v5_path()
+        import ring_analyze
+        return ring_analyze.default_enabled(ring_analyze.available_rules())
+
     @property
     def default_commands(self) -> dict:
         return dict(self.base.DEFAULT_COMMANDS)

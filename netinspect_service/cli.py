@@ -291,6 +291,17 @@ def _security_params(args) -> dict:
     return params
 
 
+def _ring_params(args) -> dict:
+    """ring 子命令 → ring_online 任务 params（服务端再校验）。
+    环路采样 SSH 固定 22 端口（保持简单，不提供 --port）。"""
+    params = {"devices": _devices_param(args.ring_devfile),
+              "interval_seconds": args.interval_seconds,
+              "device_class": args.device_class}
+    if args.rules.strip():
+        params["rules"] = [s.strip() for s in args.rules.split(",") if s.strip()]
+    return params
+
+
 def _cmd_traffic(args, url: str, local) -> int:
     """提交 traffic_send / traffic_recv 任务，轮询到结束并打印结果。"""
     kind = "traffic_send" if args.cmd == "traffic-send" else "traffic_recv"
@@ -542,6 +553,83 @@ def _print_probe_summary(result) -> None:
         print(f"  · {ev}")
 
 
+def _cmd_ring(args, url: str, local) -> int:
+    """提交 ring_online 任务，轮询到结束并打印实际间隔/告警/故障/逐台采样状态。"""
+    params = _ring_params(args)
+    if local:
+        from .tasks import build_manager
+        mgr = build_manager()
+        task = mgr.start("ring_online", params)
+        print(f"任务 {task.id} 已启动（本地模式）")
+        while task.ended_at is None:
+            time.sleep(0.3)
+        if args.json:
+            print(json.dumps(task.public(recent=0), ensure_ascii=False))
+        else:
+            print(f"任务结束：{task.state}" + (f" · {task.error}" if task.error else ""))
+            _print_ring_summary(task.result)
+        return 0 if task.state == "ok" else 1
+
+    code, body = _http("POST", f"{url}/api/tasks",
+                       body={"kind": "ring_online", "params": params}, token=args.token)
+    if code != 200:
+        print(f"启动失败 HTTP {code}: {body.get('detail') or body.get('error', '')}",
+              file=sys.stderr)
+        return 1
+    task_id = body["task_id"]
+    print(f"任务 {task_id} 已启动")
+    while True:
+        code, st = _http("GET", f"{url}/api/tasks/{task_id}", token=args.token)
+        if code != 200:
+            print(f"查询任务失败 HTTP {code}: {st.get('detail') or st.get('error', '')}",
+                  file=sys.stderr)
+            return 1
+        if st.get("ended_at") is not None:
+            break
+        time.sleep(0.5)
+    if args.json:
+        print(json.dumps(st, ensure_ascii=False))
+    else:
+        print(f"任务结束：{st.get('state')}" + (f" · {st.get('error')}" if st.get("error") else ""))
+        _print_ring_summary(st.get("result"))
+    return 0 if st.get("state") == "ok" else 1
+
+
+def _print_ring_summary(result) -> None:
+    """环路两轮采样结果：实际间隔 + 告警/故障统计 + 逐台两轮状态 + warnings。"""
+    if not isinstance(result, dict) or result.get("kind") != "ring_online":
+        return
+    if result.get("cancelled"):
+        print("\n（两轮采样已取消）")
+        for w in result.get("warnings") or []:
+            print(f"  ⚠ {w}")
+        return
+    print(f"\n两轮采样实际间隔 {result.get('interval_text')}"
+          f"（配置 {result.get('configured_interval_seconds'):g} 秒）")
+    s = result.get("summary") or {}
+    print(f"设备 {s.get('devices')} · 告警 {s.get('total', 0)} 条"
+          f"（高危 {s.get('high', 0)} / 一般 {s.get('medium', 0)} / 提示 {s.get('low', 0)}）"
+          f" · 故障 {s.get('faults_total', len(result.get('faults') or []))} 个")
+    for f_ in (result.get("faults") or [])[:5]:
+        print(f"  · [{f_.get('severity', '')}] {f_.get('title', '')}"
+              f" — {f_.get('summary', '')}")
+    for a in (result.get("alerts") or [])[:10]:
+        print(f"  [{a.get('severity', '')}] {a.get('rule_id', '')} "
+              f"{a.get('device', '')} {str(a.get('evidence', ''))[:80]}")
+    if len(result.get("alerts") or []) > 10:
+        print(f"  … 还有 {len(result['alerts']) - 10} 条告警")
+    for d in result.get("devices") or []:
+        ok1, ok2 = d.get("round1_ok"), d.get("round2_ok")
+        mark = "✅" if (ok1 and ok2) else "❌"
+        line = (f"  {mark} {d.get('host')} ({d.get('devtype')}) "
+                f"第1轮={'ok' if ok1 else '失败'} 第2轮={'ok' if ok2 else '失败'}")
+        if d.get("error"):
+            line += f" · {d['error']}"
+        print(line)
+    for w in result.get("warnings") or []:
+        print(f"  ⚠ {w}")
+
+
 def _print_result_summary(result, as_json: bool) -> None:
     if not isinstance(result, dict) or as_json:
         return
@@ -727,6 +815,17 @@ def build_parser() -> argparse.ArgumentParser:
                           "port_security；缺省全部 5 项）")
     sec.add_argument("--port", type=int, default=22, help="SSH 端口（默认 22）")
 
+    rg = sub.add_parser("ring", help="环路告警·在线两轮采样（kind=ring_online）")
+    rg.add_argument("--ring-devfile", dest="ring_devfile", required=True,
+                    help="设备清单文件路径或 JSON 设备列表（必需；SSH 固定 22 端口）")
+    rg.add_argument("--interval-seconds", dest="interval_seconds", type=float, default=1800.0,
+                    help="两轮间隔秒（0..86400，默认 1800；0 = 立即第二轮，测试用）")
+    rg.add_argument("--rules", default="",
+                    help="勾选判据 id，逗号分隔（如 D1,D5；缺省用服务端默认判据）")
+    rg.add_argument("--device-class", dest="device_class", default="aggregation",
+                    choices=["core", "aggregation", "access"],
+                    help="设备角色档（默认 aggregation）")
+
     run = sub.add_parser("run", help="启动任务")
     run.add_argument("run_cmd", choices=sorted(_KIND_BY_CMD))
     run.add_argument("--devices", default="", help="清单文件路径或 JSON 设备列表（single 除外）")
@@ -801,6 +900,8 @@ def main(argv=None) -> int:
         return _cmd_probe(args, url, args.local)
     if args.cmd == "security":
         return _cmd_security(args, url, args.local)
+    if args.cmd == "ring":
+        return _cmd_ring(args, url, args.local)
     return 2
 
 

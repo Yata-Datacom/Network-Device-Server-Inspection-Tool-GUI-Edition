@@ -52,7 +52,7 @@
 | 组件 | 位置 | 说明 |
 |---|---|---|
 | 守护进程 | `netinspect_service/api.py`（入口 `netinspectd`） | FastAPI + uvicorn；`--host/--port/--reload/--token/--token-file`；token 鉴权中间件 + 访问日志脱敏 |
-| 任务管理 | `netinspect_service/tasks.py` | TaskManager/TaskState/TaskEvent + P0/P1 runner（连通性/巡检/备份/基线/流量/安全/主动探测）+ 本地操作 |
+| 任务管理 | `netinspect_service/tasks.py` | TaskManager/TaskState/TaskEvent + P0/P1 runner（连通性/巡检/备份/基线/流量/安全/主动探测/环路在线两轮采样）+ 本地操作 |
 | 引擎适配 | `netinspect_service/engine.py` | HeadlessEngine：v5 引擎懒加载 + 解绑调用 |
 | CLI | `netinspect_service/cli.py`（入口 `netinspect-cli`） | 标准库 urllib；`--url/--token/--local/--json/--follow`；token 只走 `Authorization` 头 |
 | 占位 Web 控制台 | `netinspect_service/static/index.html` | 仅验证 API 连通与任务流；token 换 HttpOnly cookie（不写浏览器存储）；**正式界面按契约另行设计** |
@@ -69,11 +69,12 @@
 | **P1（已落地·第三项）** | **流量测试（发送/接收）**：新增任务类型 `traffic_send` / `traffic_recv`（不新增 HTTP 路由，复用 `POST /api/tasks`，token 鉴权与 SSE 进度自动覆盖），经 `engine.base` 复用 v5 `TrafficGenerator`/`Stats`/`TCPServer`，零复制发包/收包实现。**发送侧统计口径：只统计发包**（v5 发生器只发不收），`recv_packets`/`loss_packets` 恒为 `null`（不编数字），收包/丢包看接收侧任务或对端；`rate=0` 不限速时结果带 `unlimited_rate: true`（契约 §8.5 要求警示）。接收侧 `connections` 固定 0（TCPServer 未暴露累计连接数，note 如实说明）。端口被占用、raw socket 无权限（Linux 上 icmp/tcp-syn 需 root 或 `CAP_NET_RAW`）→ 任务 `failed` + 中文提示，daemon 不崩；参数校验统一 `ValueError` → `failed`。CLI `traffic-send`/`traffic-recv`、占位 Web 控制台「流量测试」卡片（rate=0 警示、继续用 cookie 会话） | ✅ |
 | **P1（已落地·第四项）** | **安全核查**：新增任务类型 `security_check`（不新增 HTTP 路由，复用 `POST /api/tasks`，kind=`security_check`；token 鉴权、SSE 进度流与取消端点自动覆盖）。DeviceEntry[] → 逐台逐项**只读**核查（DHCP snooping / DAI / DNS / 端口隔离 / 端口安全）+ 修复建议：下发命令只来自 v5 `SECURITY_CHECKS`（全部 display/show 查询，**只读不推配置**），判定经 `engine.py` 懒加载透传 v5 `judge_security_item`——判定逻辑/命令表零复制；支持 `items` 子集（未知项 → 中文参数错误）与 `port`（默认 22）；命令表外的设备类型（如 linux）整台跳过不建连接；单台连接失败不中断其他设备；取消在设备边界与核查项之间检查、已完成结果保留；设备级状态由最差项决定（fail→异常 / warn→警告 / 其余→通过）。CLI `security` 子命令（每台每项 ✅/⚠️/❌/➖ + 建议）。占位 Web 控制台卡片因改动量超本轮约定暂缺 | ✅ |
 | **P1（已落地·第五项）** | **主动探测**：新增任务类型 `probe`（不新增 HTTP 路由，复用 `POST /api/tasks`，kind=`probe`；token 鉴权、SSE 进度流与取消端点自动覆盖）。单次探测（一次任务一次探测，不循环设备）：`icmp` / `dns` / `dhcp` / `arp` / `vlan`（大小写不敏感），探测逻辑 100% 透传 v5 `icmp_ping`/`dns_probe`/`dhcp_probe`/`arp_probe`/`vlan_probe`（经 `engine.py` 懒加载），服务层零复制。统一输出形状 `{"type", "status"(ok/warn/fail/na), "summary"(一句中文结论), "data", "evidence", "duration_ms"}`（见 §4.4）。权限/平台：dhcp/dns 等探测在 Linux 非 root（raw socket/广播发送被拒，`PermissionError`）→ 任务 `failed` + 中文提示「需要 root 或 CAP_NET_RAW / Windows 以管理员身份运行」，daemon 不崩不挂起。取消（✂）：阻塞探测调用前检查 `stop_event`、调用返回后再检查——取消后 `cancelled`、阶段事件保留；`dhcp_probe` 单次最长 30s 无法中途打断（仅调用前检查）。CLI `probe` 子命令（结论 + 结构化数据 + evidence）。占位 Web 控制台探测卡片本轮跳过（改动量约定），后续补 | ✅ |
-| P1（其余规划） | 环路在线两轮采样、known_hosts 管理；占位 Web 控制台安全核查/主动探测卡片 | 📋 |
+| **P1（已落地·第六项）** | **环路告警·在线两轮采样**：新增任务类型 `ring_online`（不新增 HTTP 路由，复用 `POST /api/tasks`，kind=`ring_online`；token 鉴权、SSE 进度流与取消端点自动覆盖）。同一批设备跑两轮相同命令集（缺省取 v5 `ring_panel.RING_COMMANDS`，默认间隔 30 分钟），解析/判定 100% 经 `engine.py` 懒加载透传 v5 `ring_parsers.parse_device_sample` / `ring_analyze.analyze_samples`（规则/解析零复制；`ring_panel` 顶层 import tkinter，无头环境导入失败时回退用 ast 从源码读 `RING_COMMANDS` 字面量）。**采样间隔按实际耗时记录并展示**（契约 §4：result 带 `interval_seconds`/`interval_text`，不写死 30 分钟）。采样串行（不实现 workers）；命令集为空的设备类型（如 linux）跳过并记 warning；单台异常只记设备级错误不中断任务；`commands`（列表/字典，缺省按设备类型）、`interval_seconds`（0..86400，默认 1800，0=立即第二轮；`interval_minutes` 别名）、`rules`/`criteria` 判据勾选（缺省 `ring_default_enabled()`，未知 id 忽略并计入 warnings，全部无效 → ValueError）、`device_class`（core/aggregation/access）；等待阶段 ≤1s 分片 sleep、片间检查取消并 emit 剩余秒数进度；取消 → `cancelled` + 结果带部分信息。result 不含 samples1/samples2 全量（体积控制）。CLI `ring` 子命令（`--ring-devfile` 必需 / `--interval-seconds` / `--rules` / `--device-class`；SSH 固定 22）。占位 Web 控制台环路卡片本轮跳过（改动量约定），后续补 | ✅ |
+| P1（其余规划） | known_hosts 管理；占位 Web 控制台安全核查/主动探测/环路卡片 | 📋 |
 | P2（规划） | 环路离线分析 API 化、GUI 连接 daemon（共享任务视图）、定时任务（cron 表达式内置；探测的「定时」同属 P2） | 📋 |
 
 任务类型名（`POST /api/tasks` 的 `kind`）：`connectivity` / `inspect_single` /
-`inspect_batch` / `backup` / `baseline` / `traffic_send` / `traffic_recv` / `security_check` / `probe`。
+`inspect_batch` / `backup` / `baseline` / `traffic_send` / `traffic_recv` / `security_check` / `probe` / `ring_online`。
 参数与结果结构见契约 §3/§4、本文 §4.2 与 `tests/test_service.py` 的用例（活文档）。
 
 ## 4. API 速查
@@ -479,6 +480,6 @@ localStorage/sessionStorage，页面后续 fetch 与 EventSource 均通过 cooki
 | 主动探测（P1 第五项，Windows 实测） | ⚠️ 功能验证通过、全量套件受会话沙箱环境限制（2026-12-28，`.venv-build` Python 3.11）：全量 pytest 388 项：317 通过 / 17 跳过 / **0 失败** / 54 setup 错误——54 个错误全部为「当前 DSH 沙箱环境无法创建/枚举 `tmp_path` 临时目录（WinError 5 拒绝访问）」，属环境问题且含大量既有用例（最小 `tmp_path` 用例同样报错；权限修复脚本因审批通道不可用未能执行），正常终端/WSL 环境应全跑。probe 的 7 个新用例**不依赖 tmp_path**（探测用例全程不写文件，数据目录用固定相对路径），本环境实测 7/7 通过：5 种 type 正常路径（status/summary/data 形状、默认参数透传、大小写不敏感）、dhcp 服务器个数 0/1/>1→fail/ok/warn 与 err→fail、参数校验 21 项（未知 type/缺 target/count 越界/timeout 越界/非数字/repeat 越界/dns_server 非法 IPv4 → `failed` + 中文、无 traceback、不触发探测）、假引擎 `PermissionError` → `failed` + 「root/CAP_NET_RAW/管理员」提示且后续任务不受影响、阻塞探测中取消 → `cancelled` + 阶段事件保留 + 结果保留、启动前取消 → 不执行探测、CLI `probe` 解析；另用独立脚本（不经 pytest fixture）复跑全部场景通过；ruff All checks passed。残留：本会话沙箱创建的 `pytest-tmp-*` 临时目录因 ACL 无法删除（待人工清理） |
 | ruff（`ruff check .`，门禁 E9/F/B 已随上游合入） | ✅ All checks passed（`netinspect_service/api.py` 8 处 B904 已补 `from exc` / `from None`） |
 | systemd 真机部署 | ⏳ 待 Linux 环境验证（单元文件为示例模板） |
-| P1 能力（token 鉴权 + 报告导出 API + 流量测试 + 安全核查 + 主动探测） | ✅ 均已落地（其余 P1：环路采样/known_hosts 📋；占位 Web 控制台安全核查/主动探测卡片 📋） |
+| P1 能力（token 鉴权 + 报告导出 API + 流量测试 + 安全核查 + 主动探测 + 环路在线两轮采样） | ✅ 均已落地（其余 P1：known_hosts 📋；占位 Web 控制台安全核查/主动探测/环路卡片 📋） |
 
 > 本文档与代码不一致时，以代码为准并回来修文档（与契约 §11 同一约定）。
