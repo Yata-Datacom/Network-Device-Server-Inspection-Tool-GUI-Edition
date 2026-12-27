@@ -20,7 +20,18 @@
     `--local` 进程内执行，口令只认 `--password-env`）；`static/index.html`
     占位 Web 控制台（正式界面按接口契约另行设计）。
   - P0 能力落地：连通性测试 / 单机巡检 / 批量巡检 / 配置备份 / 配置基线；
-    P1 规划：流量测试 / 安全核查 / 主动探测 / 环路在线采样 / 报告导出 / 鉴权。
+    P1 规划：流量测试 / 安全核查 / 主动探测 / 环路在线采样 / 报告导出。
+  - **P1 第一项 token 鉴权落地（netinspectd）**：全部 `/api/*`（含 SSE 与
+    `/api/health`）强制校验 token，未带/错误返回 401 JSON，比较使用
+    `hmac.compare_digest`；token 来源优先级 环境变量 `NETINSPECT_TOKEN` >
+    `--token` > 自动生成（`secrets.token_urlsafe`，stdout 仅打印一次，可选
+    `--token-file` 写 0600 文件）；回环地址同样启用鉴权且无关闭开关；
+    `--host 0.0.0.0`（及任何非回环地址）未提供 token 时拒绝启动（非零退出）；
+    CLI 支持 `--token` / `NETINSPECT_TOKEN`（token 只走 `Authorization` 头）；
+    占位 Web 控制台支持登录框与 `/?token=` 换 HttpOnly cookie；token 不进日志、
+    访问日志、错误信息或任务事件（uvicorn 访问日志查询串脱敏 `token=***`）。
+    测试补齐无/错/正确 token、SSE 401、CLI 带 token、0.0.0.0 拒绝启动、
+    token 不泄漏断言；`docs/LINUX_SERVICE.md` §3/§4/§5.1/§5.4/§6 同步更新。
   - `packaging/netinspectd.service` systemd 单元示例。
   - pyproject：新增 `service` extra（fastapi/uvicorn/httpx，仅 Linux 部署需要）、
     入口点 `netinspectd` / `netinspect-cli`；CI 两平台安装 `.[dev,service]`。

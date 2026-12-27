@@ -342,13 +342,153 @@ def test_cli_parser_local_and_url():
     assert args.local and args.json and args.cmd == "status"
 
 
+def test_cli_parser_token_flag(monkeypatch):
+    monkeypatch.delenv("NETINSPECT_TOKEN", raising=False)
+    args = build_parser().parse_args(["--token", "tok-value", "status"])
+    assert args.token == "tok-value"
+
+
+def test_cli_sends_token_and_hides_it(monkeypatch, capsys):
+    """CLI 用 Authorization: Bearer 携带 token；token 不出现在输出/错误里。"""
+    import http.server
+    import threading
+    from netinspect_service import cli
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            state["seen"].append(self.headers.get("Authorization", ""))
+            if self.path == "/api/health":
+                if self.headers.get("Authorization") == f"Bearer {state['expected']}":
+                    self._send_json(200, {"ok": True, "version": "6.5.0", "uptime": 1.0,
+                                          "task_kinds": ["connectivity"], "task_count": 0})
+                else:
+                    self._send_json(401, {"error": "unauthorized",
+                                          "detail": "缺少或无效的访问令牌"})
+            elif self.path.endswith("/events"):
+                body = b'data: {"kind": "done", "state": "ok", "ts": 0}\n\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def _send_json(self, code, obj):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    state = {"expected": "cli-secret-token", "seen": []}
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+        monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+        monkeypatch.delenv("NETINSPECT_TOKEN", raising=False)
+
+        rc = cli.main(["--url", url, "--token", "cli-secret-token", "status"])
+        out = capsys.readouterr()
+        assert rc == 0 and "6.5.0" in out.out
+        assert state["seen"][-1] == "Bearer cli-secret-token"
+        assert "cli-secret-token" not in out.out + out.err
+
+        # 环境变量 NETINSPECT_TOKEN 优先于 --token
+        state["expected"] = "env-secret-token"
+        monkeypatch.setenv("NETINSPECT_TOKEN", "env-secret-token")
+        rc = cli.main(["--url", url, "--token", "ignored-cli-token", "status"])
+        out = capsys.readouterr()
+        assert rc == 0
+        assert state["seen"][-1] == "Bearer env-secret-token"
+        assert "env-secret-token" not in out.out + out.err
+        assert "ignored-cli-token" not in out.out + out.err
+
+        # 错误 token → 401，错误输出不含 token
+        monkeypatch.delenv("NETINSPECT_TOKEN", raising=False)
+        state["expected"] = "server-only-token"
+        rc = cli.main(["--url", url, "--token", "wrong-cli-token", "status"])
+        out = capsys.readouterr()
+        assert rc == 1 and "401" in out.err
+        assert "wrong-cli-token" not in out.out + out.err
+
+        # 无 token → 401
+        rc = cli.main(["--url", url, "status"])
+        out = capsys.readouterr()
+        assert rc == 1 and "401" in out.err
+
+        # SSE 订阅同样携带 Authorization 头
+        state["expected"] = "sse-cli-token"
+        cli._sse_follow(f"{url}/api/tasks/t0001/events", False, token="sse-cli-token")
+        out = capsys.readouterr()
+        assert state["seen"][-1] == "Bearer sse-cli-token"
+        assert "done" in out.out and "sse-cli-token" not in out.out + out.err
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+# ── 7. token 鉴权（P1 第一项） ───────────────────────────────────────────
+
+def test_daemon_token_resolution_priority_and_public_host():
+    from netinspect_service import api
+    assert api.resolve_token("0.0.0.0", cli_token="cli-tok", env_token=None) == (
+        "cli-tok", False)
+    assert api.resolve_token("0.0.0.0", cli_token="cli-tok",
+                             env_token="env-tok") == ("env-tok", False)
+    token, generated = api.resolve_token("127.0.0.1", cli_token=None, env_token=None)
+    assert generated and len(token) >= 32
+    with pytest.raises(ValueError):
+        api.resolve_token("0.0.0.0", cli_token=None, env_token=None)
+    with pytest.raises(ValueError):
+        api.resolve_token("192.0.2.10", cli_token=None, env_token=None)
+
+
+def test_daemon_refuses_public_host_without_token(monkeypatch, capsys):
+    from netinspect_service import api
+    monkeypatch.delenv("NETINSPECT_TOKEN", raising=False)
+    rc = api.main(["--host", "0.0.0.0", "--port", "8377"])
+    out = capsys.readouterr()
+    assert rc != 0
+    assert "0.0.0.0" in out.err and "NETINSPECT_TOKEN" in out.err
+    assert out.out == ""
+
+
+def test_token_redacting_filter_hides_query_token():
+    import logging
+    from netinspect_service.api import _TokenRedactingFilter
+    rec = logging.LogRecord(
+        "uvicorn.access", logging.INFO, __file__, 1,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:5000", "GET", "/?token=SECRET-QUERY-TOKEN", "1.1", 303),
+        None)
+    assert _TokenRedactingFilter().filter(rec) is True
+    msg = rec.getMessage()
+    assert "SECRET-QUERY-TOKEN" not in msg
+    assert "token=***" in msg
+
+
 # ── 6. API 冒烟（无 fastapi 自动跳过；api 模块本身可安全导入） ───────────
 
-def _api_client(tmp_path, **engine_kw):
+_TEST_TOKEN = "test-token-abc123"
+
+
+def _api_client(tmp_path, token=_TEST_TOKEN, auth=True, **engine_kw):
     from netinspect_service.api import create_app
     eng = FakeEngine(tmp_path, **engine_kw)
     mgr = build_manager(eng)
-    return TestClient(create_app(manager=mgr, engine=eng)), eng
+    client = TestClient(create_app(manager=mgr, engine=eng, token=token))
+    if auth:
+        client.headers["Authorization"] = f"Bearer {token}"
+    return client, eng
 
 
 @requires_fastapi
@@ -408,3 +548,139 @@ def test_api_index_served(tmp_path):
     client, _ = _api_client(tmp_path)
     r = client.get("/")
     assert r.status_code == 200 and "netinspectd" in r.text
+
+
+@requires_fastapi
+def test_api_auth_missing_wrong_correct(tmp_path):
+    token = "unit-secret-token-xyz"
+    client, _ = _api_client(tmp_path, token=token, auth=False)
+    # 无 token：所有 /api/* 一律 401 + JSON；默认 /api/health 也要鉴权
+    for method, path in [("GET", "/api/health"), ("GET", "/api/system/gateways"),
+                         ("GET", "/api/tasks"), ("GET", "/api/profiles"),
+                         ("POST", "/api/tasks")]:
+        if method == "GET":
+            r = client.get(path)
+        else:
+            r = client.post(path, json={"kind": "connectivity", "params": {}})
+        assert r.status_code == 401
+        assert r.headers["content-type"].startswith("application/json")
+        body = r.json()
+        assert body.get("error") == "unauthorized"
+        assert token not in r.text
+    # 错误 token → 401，响应体不回显 token
+    r = client.get("/api/health", headers={"Authorization": "Bearer wrong-token"})
+    assert r.status_code == 401
+    assert "wrong-token" not in r.text and token not in r.text
+    # 正确 token（Authorization: Bearer / X-API-Token）→ 200
+    r = client.get("/api/health", headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200 and r.json()["ok"] is True
+    r = client.get("/api/health", headers={"X-API-Token": token})
+    assert r.status_code == 200 and r.json()["ok"] is True
+
+
+@requires_fastapi
+def test_api_create_app_without_token_still_enforces_auth(tmp_path):
+    """不传 token 时 create_app 自动生成随机 token，绝不出现“关闭鉴权”状态。"""
+    from netinspect_service.api import create_app
+    eng = FakeEngine(tmp_path)
+    mgr = build_manager(eng)
+    app = create_app(manager=mgr, engine=eng)
+    assert len(app.state.token) >= 32
+    client = TestClient(app)
+    assert client.get("/api/health").status_code == 401
+    r = client.get("/api/health",
+                   headers={"Authorization": f"Bearer {app.state.token}"})
+    assert r.status_code == 200
+
+
+@requires_fastapi
+def test_api_sse_requires_token(tmp_path):
+    token = "sse-secret-token"
+    client, _ = _api_client(tmp_path, token=token, auth=False)
+    h = {"Authorization": f"Bearer {token}"}
+    r = client.post("/api/tasks", json={"kind": "connectivity",
+                                        "params": {"devices": {"path": "x.txt"}}},
+                    headers=h)
+    assert r.status_code == 200
+    task_id = r.json()["task_id"]
+    for _ in range(100):
+        st = client.get(f"/api/tasks/{task_id}", headers=h).json()
+        if st["ended_at"] is not None:
+            break
+        time.sleep(0.05)
+    # 无 token / 错误 token 的 SSE 请求同样 401 + JSON
+    r = client.get(f"/api/tasks/{task_id}/events")
+    assert r.status_code == 401
+    assert "text/event-stream" not in r.headers.get("content-type", "")
+    assert token not in r.text
+    r = client.get(f"/api/tasks/{task_id}/events",
+                   headers={"Authorization": "Bearer bad-sse-token"})
+    assert r.status_code == 401 and "bad-sse-token" not in r.text
+    with client.stream("GET", f"/api/tasks/{task_id}/events",
+                       headers=h) as resp:
+        assert resp.status_code == 200
+        body = "".join(chunk for chunk in resp.iter_text())
+    assert "data: " in body and "done" in body
+
+
+@requires_fastapi
+def test_api_cookie_session_and_root_token_exchange(tmp_path):
+    token = "cookie-secret-token"
+    client, _ = _api_client(tmp_path, token=token, auth=False)
+    # 错误 token 登录失败且不回显
+    r = client.post("/auth/session", json={"token": "bad-login-token"})
+    assert r.status_code == 401
+    assert "bad-login-token" not in r.text and token not in r.text
+    # 正确 token 登录 → HttpOnly cookie（不直接把主 token 放进 Set-Cookie）
+    r = client.post("/auth/session", json={"token": token})
+    assert r.status_code == 200 and r.json()["ok"] is True
+    set_cookie = r.headers.get("set-cookie", "")
+    assert "httponly" in set_cookie.lower() and token not in set_cookie
+    # 仅凭 cookie 即可访问 /api/health
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    # 登出后 cookie 失效
+    assert client.post("/auth/logout").status_code == 200
+    assert client.get("/api/health").status_code == 401
+    # /?token=... → 换 cookie 并 303 清理地址栏
+    r = client.get("/", params={"token": token}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/"
+    assert "httponly" in r.headers.get("set-cookie", "").lower()
+    assert token not in r.headers.get("set-cookie", "")
+    assert client.get("/api/health").status_code == 200
+    # 错误的 ?token= → 401 且不回显
+    r = client.get("/", params={"token": "bad-root-token"})
+    assert r.status_code == 401
+    assert "bad-root-token" not in r.text and token not in r.text
+
+
+@requires_fastapi
+def test_daemon_autogen_token_stdout_once_and_file_0600(tmp_path, monkeypatch, capsys):
+    from netinspect_service import api
+    import uvicorn
+
+    monkeypatch.delenv("NETINSPECT_TOKEN", raising=False)
+    captured = {}
+
+    def fake_run(app, **kwargs):
+        captured["app"] = app
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+    token_file = tmp_path / "netinspectd.token"
+    rc = api.main(["--host", "127.0.0.1", "--port", "0",
+                   "--token-file", str(token_file)])
+    assert rc == 0
+    out = capsys.readouterr()
+    token = captured["app"].state.token
+    assert len(token) >= 32
+    assert out.out.count(token) == 1            # 自动生成的 token 只在 stdout 打印一次
+    assert token not in out.err
+    assert token_file.read_text(encoding="utf-8").strip() == token
+    if os.name == "posix":
+        assert (os.stat(token_file).st_mode & 0o777) == 0o600
+    # uvicorn 日志配置挂了 token 查询串脱敏过滤器
+    log_cfg = captured["kwargs"].get("log_config")
+    assert log_cfg
+    assert any("token_redact" in h.get("filters", [])
+               for h in log_cfg["handlers"].values())

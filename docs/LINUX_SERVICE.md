@@ -41,18 +41,21 @@
    用于 cron/首次上手）。两模式走同一套 runner 代码。
 3. **任务模型统一**——daemon 与 GUI 共用同一状态机与事件词表（契约 §5）：
    任务级 `pending→running→ok|failed|cancelled`，设备级终态在事件与结果里。
-4. **安全默认值**——只绑 127.0.0.1；口令只经 POST body、落盘即 vault token、
+4. **安全默认值**——只绑 127.0.0.1；**全部 `/api/*` 强制 token 鉴权**（含 SSE 与
+   `/api/health`，回环地址也启用、没有关闭开关）；监听非回环地址且未提供 token 时
+   拒绝启动；token 优先级 `NETINSPECT_TOKEN` > `--token` > 自动生成（stdout 仅打印
+   一次，可选 `--token-file` 写 0600 文件）；口令只经 POST body、落盘即 vault token、
    GET 一律 `******`、任务 params/事件自动脱敏；CLI 口令只认 `--password-env`。
 
 ## 2. 组件清单
 
 | 组件 | 位置 | 说明 |
 |---|---|---|
-| 守护进程 | `netinspect_service/api.py`（入口 `netinspectd`） | FastAPI + uvicorn；`--host/--port/--reload` |
+| 守护进程 | `netinspect_service/api.py`（入口 `netinspectd`） | FastAPI + uvicorn；`--host/--port/--reload/--token/--token-file`；token 鉴权中间件 + 访问日志脱敏 |
 | 任务管理 | `netinspect_service/tasks.py` | TaskManager/TaskState/TaskEvent + 5 个 P0 runner + 本地操作 |
 | 引擎适配 | `netinspect_service/engine.py` | HeadlessEngine：v5 引擎懒加载 + 解绑调用 |
-| CLI | `netinspect_service/cli.py`（入口 `netinspect-cli`） | 标准库 urllib；`--url/--local/--json/--follow` |
-| 占位 Web 控制台 | `netinspect_service/static/index.html` | 仅验证 API 连通与任务流；**正式界面按契约另行设计** |
+| CLI | `netinspect_service/cli.py`（入口 `netinspect-cli`） | 标准库 urllib；`--url/--token/--local/--json/--follow`；token 只走 `Authorization` 头 |
+| 占位 Web 控制台 | `netinspect_service/static/index.html` | 仅验证 API 连通与任务流；token 换 HttpOnly cookie（不写浏览器存储）；**正式界面按契约另行设计** |
 | systemd 单元 | `packaging/netinspectd.service` | 示例：专用用户、Restart=on-failure、localhost |
 | 测试 | `tests/test_service.py` | 管理器/运行器/红线/CLI/API 冒烟（无 fastapi 自动跳过） |
 
@@ -61,7 +64,8 @@
 | 期 | 能力 | 状态 |
 |---|---|---|
 | **P0（已落地）** | 连通性测试、单机巡检、批量巡检、配置备份、配置基线；本地操作：网关/模板/档案 CRUD/预设 CRUD/报告列表/健康检查 | ✅ |
-| P1（规划） | 流量测试（发送/接收）、安全核查、主动探测、环路在线两轮采样、报告导出 API、**token 鉴权**（暴露网络前必须）、known_hosts 管理 | 📋 |
+| **P1（已落地·第一项）** | **token 鉴权**：全部 `/api/*`（含 SSE）强制校验；`NETINSPECT_TOKEN` > `--token` > 自动生成；`--host 0.0.0.0` 无 token 拒绝启动；CLI/Web 控制台配套 | ✅ |
+| P1（其余规划） | 流量测试（发送/接收）、安全核查、主动探测、环路在线两轮采样、报告导出 API、known_hosts 管理 | 📋 |
 | P2（规划） | 环路离线分析 API 化、GUI 连接 daemon（共享任务视图）、定时任务（cron 表达式内置） | 📋 |
 
 任务类型名（`POST /api/tasks` 的 `kind`）：`connectivity` / `inspect_single` /
@@ -73,7 +77,19 @@
 完整端点表见 `api.py` 模块 docstring 与运行时 `/docs`（FastAPI 自动文档）。
 概览：
 
+**鉴权**：所有 `/api/*`（含 `/api/health` 与 SSE `/api/tasks/{id}/events`）必须携带
+token；未带或错误一律返回 `401` + JSON
+`{"error": "unauthorized", "detail": "缺少或无效的访问令牌"}`（比较使用
+`hmac.compare_digest` 常量时间）。客户端传递方式：
+
+- CLI / curl：`Authorization: Bearer <token>`（也支持 `X-API-Token: <token>`）；
+- 浏览器：`POST /auth/session`（JSON `{"token": "..."}`）或 `GET /?token=<token>`
+  换取 HttpOnly 会话 cookie（`netinspect_token`，SameSite=Strict；cookie 内是派生
+  会话标识而非主 token），之后 fetch/EventSource 自动带 cookie。
+
 ```
+POST /auth/session                  浏览器用 token 换 HttpOnly cookie（JSON body）
+POST /auth/logout                   清除会话 cookie
 GET  /api/health                    健康检查（版本/能力/任务数）
 GET  /api/system/gateways           网关探测
 GET  /api/templates[?vendor=]       内置方案库
@@ -85,7 +101,7 @@ GET  /api/tasks                     任务列表
 GET  /api/tasks/{id}                详情（params 脱敏 + 结果 + 最近事件）
 GET  /api/tasks/{id}/events         SSE 进度流（从头回放 + 实时）
 POST /api/tasks/{id}/cancel         取消
-GET  /                              占位 Web 控制台
+GET  /                              占位 Web 控制台（`/?token=<token>` 换 cookie 并 303 清理 URL）
 ```
 
 SSE 事件词表与契约 §5.2 一致：`{"kind": "task|device|log|done", "state": …,
@@ -100,9 +116,25 @@ SSE 事件词表与契约 §5.2 一致：`{"kind": "task|device|log|done", "stat
 #（引擎模块 import tkinter 需要；无头服务器不需要 X 显示）
 python3 -m venv /opt/netinspect/venv
 /opt/netinspect/venv/bin/pip install -e ".[service]"     # 在仓库根目录
+
+# 方式 A（推荐）：环境变量提供 token（优先级最高，不进 shell history/ps）
+export NETINSPECT_TOKEN='<强随机令牌>'
 /opt/netinspect/venv/bin/netinspectd --port 8377
+
+# 方式 B：命令行提供 token（会进 shell history/ps，仅开发调试）
+/opt/netinspect/venv/bin/netinspectd --port 8377 --token '<令牌>'
+
+# 方式 C：不提供 token（仅回环地址允许）→ 自动生成随机 token 并打印到 stdout 一次；
+# 可加 --token-file 把 token 写入权限 0600 的文件
+/opt/netinspect/venv/bin/netinspectd --port 8377 \
+    --token-file /opt/netinspect/netinspectd.token
 # → http://127.0.0.1:8377（Web 控制台） · /docs（API 文档）
 ```
+
+token 来源优先级固定为：环境变量 `NETINSPECT_TOKEN` > `--token` > 自动生成。
+自动生成的 token 只在 stdout 打印一次（不写入日志/错误信息）；回环地址也始终启用
+鉴权。网络监听（`--host 0.0.0.0` 或任何非回环地址）必须显式提供 token，否则拒绝
+启动并返回非零退出码。
 
 ### 5.2 systemd（生产）
 
@@ -117,6 +149,11 @@ sudo systemctl enable --now netinspectd
 journalctl -u netinspectd -f
 ```
 
+生产建议用权限 0600 的 `EnvironmentFile`（如
+`/etc/netinspect/netinspectd.env`，内容为 `NETINSPECT_TOKEN=<令牌>`）注入 token，
+并在 systemd 单元里加 `EnvironmentFile=/etc/netinspect/netinspectd.env`；若使用回环
+地址自动生成，令牌只在首次启动时打印到 journal 一次。
+
 ### 5.3 数据目录
 
 与引擎单一事实来源一致（契约 §6）：源码运行时数据文件落在仓库目录
@@ -125,9 +162,20 @@ journalctl -u netinspectd -f
 
 ### 5.4 网络暴露
 
-**默认只监听 127.0.0.1**。骨架阶段**没有鉴权**——`--host 0.0.0.0` 时启动会打印
-警告；暴露到网络/容器端口映射前，必须先加 token 认证或反代鉴权（P1 能力），
-并遵守契约 §8 全部红线（尤其：口令不进 URL/日志）。
+**默认只监听 127.0.0.1，且鉴权始终启用**（不是“仅暴露到网络才鉴权”的开关）：
+
+- 全部 `/api/*`（含 SSE 与 `/api/health`）强制 token 鉴权，未带/错误 → `401` JSON；
+- token 来源优先级：`NETINSPECT_TOKEN` > `--token` > 自动生成（仅回环地址）；
+  自动生成的 token 只在 stdout 打印一次，`--token-file` 写 0600 文件；
+- `--host 0.0.0.0`（及任何非回环地址）且未提供 token → **拒绝启动（非零退出）**；
+- CLI 用 `NETINSPECT_TOKEN` 或 `--token`，放在 `Authorization: Bearer` 头里；
+  Web 控制台用 `/?token=<令牌>`（或登录框 POST `/auth/session`）换 HttpOnly cookie，
+  EventSource 也依赖该 cookie；
+- **token 不得进入任何日志、访问日志、错误信息或任务事件**：uvicorn 访问日志挂了
+  脱敏过滤器，把 URL 查询串中的 `token=...` 替换为 `token=***`；启动/错误信息也不
+  输出已提供的 token（仅自动生成时按设计在 stdout 打印一次）；
+- 契约 §8 红线继续适用：连接口令只走请求体、不进 URL/日志；暴露到网络时仍建议
+  配合防火墙/反向代理（HTTPS）等纵深防护。
 
 ## 6. 客户端使用
 
@@ -135,6 +183,8 @@ journalctl -u netinspectd -f
 
 ```bash
 netinspect-cli status                       # 服务健康
+NETINSPECT_TOKEN='<令牌>' netinspect-cli status
+netinspect-cli --token '<令牌>' status      # 优先级：NETINSPECT_TOKEN > --token
 netinspect-cli gateways                     # 本机网关
 netinspect-cli templates --vendor huawei    # 内置方案
 netinspect-cli run connectivity --devices devices.txt --follow
@@ -150,10 +200,16 @@ netinspect-cli --local run connectivity --devices devices.txt  # 无 daemon
 
 退出码：`0` 成功 / `1` 任务失败或取消 / `2` 参数错误。cron 示例（每天 06:30
 批量巡检并落报告）：`30 6 * * * /opt/netinspect/venv/bin/netinspect-cli --local run batch --devices /opt/netinspect/devices.txt`。
+HTTP 模式下 token 只放进 `Authorization: Bearer` 请求头，不会出现在命令行输出、
+错误信息或进度事件中；`--local` 模式不连 daemon，不需要 token。
 
 ### 6.2 Web 控制台
 
-浏览器打开 `http://<host>:8377/`。当前为**占位页面**（验证 API 连通、任务启动/
+浏览器打开 `http://<host>:8377/` 后在页面输入访问令牌登录；也可以直接打开
+`http://<host>:8377/?token=<令牌>`——服务端校验后设置 HttpOnly 会话 cookie 并
+303 重定向到 `/` 清理地址栏（参考 dsh 的 `?token=` 用法）。令牌不写入
+localStorage/sessionStorage，页面后续 fetch 与 EventSource 均通过 cookie 鉴权。
+当前为**占位页面**（验证 API 连通、任务启动/
 进度/取消/结果渲染的最小实现）；正式界面由前端设计者按
 [INTERFACE_CONTRACT.md](INTERFACE_CONTRACT.md) 设计，复用同一组 API。
 
@@ -167,11 +223,12 @@ netinspect-cli --local run connectivity --devices devices.txt  # 无 daemon
 
 | 项 | 状态 |
 |---|---|
-| Windows 全量 pytest（含服务包纯逻辑测试；API 冒烟无 fastapi 自动跳过） | ✅ 331 项：326 通过 / 5 跳过 / 0 失败（2026-12-27，Python 3.14） |
-| WSL Debian 13 / Python 3.13：全量 pytest（xvfb，装 `.[dev,service]`） | ✅ 331 项全通过、0 跳过（含 5 项 FastAPI 冒烟，2026-12-27） |
+| 全量 pytest（Windows，Python 3.14，service extra 缺失） | ✅ 341 项：331 通过 / 10 跳过 / 0 失败（2026-12-27） |
+| WSL Debian 13 / Python 3.13：全量 pytest（xvfb，装 `.[dev,service]`） | ✅ 341 项全通过、0 跳过、0 失败（2026-12-27） |
+| WSL 端到端 token 鉴权（`netinspectd` 真进程） | ✅ 逐项实测（2026-12-27）：无 token `/api/health` 401、错 token 401、正确 Bearer 200、`X-API-Token` 200、无 token `POST /api/tasks` 401；SSE 无 token 401 / 带 token 200；`GET /` 200；`/?token=` 303 + 下发 HttpOnly cookie 后 `/api/health` 200；访问日志与 token 查询串脱敏（`token=***`），日志中 grep token 明文 0 命中；`--host 0.0.0.0` 无 token 退出码 2；回环无 token 自动生成（43 字符）仅 stdout 一次且可用；`--token-file` 权限 600 内容一致 |
 | WSL 端到端：daemon 启动 → health/网关 → CLI 启动连通性任务 → SSE 进度 → 结果落盘 → 占位页面可访问 → 档案明文不落盘 | ✅ 逐项实测（2026-12-27）：health `{ok:true,version:6.5.0,5 能力}`；网关 `172.25.48.1`；`POST /api/profiles` → `{"saved":"E2E","kind":"file"}` 且 `v5/profiles.json` 中 grep 明文口令 0 命中、返回视图脱敏为 `******`；`POST /api/tasks connectivity` → 任务 ok、设备级 `端口不通`（read-only 事实）；SSE 回放 4 条事件；`GET /` 200（8548 B）；`netinspect-cli status/gateways/--local run` 均正常；未知 `kind` 返回 400 |
 | ruff（`netinspect_service/`、`tests/test_service.py`） | ✅ All checks passed（仓库其余 27 条 F541/F841/F401 为历史遗留文件，未新增） |
 | systemd 真机部署 | ⏳ 待 Linux 环境验证（单元文件为示例模板） |
-| P1 能力（流量/安全/探测/环路/鉴权） | 📋 未实现 |
+| P1 能力（token 鉴权） | ✅ 已落地（其余 P1：流量/安全/探测/环路/报告导出/known_hosts 📋） |
 
 > 本文档与代码不一致时，以代码为准并回来修文档（与契约 §11 同一约定）。

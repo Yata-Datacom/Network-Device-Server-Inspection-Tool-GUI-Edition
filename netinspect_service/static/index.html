@@ -16,7 +16,7 @@
   .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
   .card h2 { font-size:14px; margin:0 0 10px; color:var(--navy); }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-  input[type=text] { flex:1; min-width:260px; padding:7px 10px; border:1px solid var(--line); border-radius:6px; }
+  input[type=text], input[type=password] { flex:1; min-width:260px; padding:7px 10px; border:1px solid var(--line); border-radius:6px; }
   button { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:8px 16px; cursor:pointer; }
   button:hover { filter:brightness(1.1); }
   button.danger { background:var(--red); }
@@ -43,6 +43,19 @@
   <div class="placeholder-note">
     ⚠ 这是服务骨架自带的**占位页面**，只用于验证 API 连通与任务流（启动/进度/取消/结果）。
     正式控制台请按接口契约设计，直接调用下方同一组 API。
+  </div>
+
+  <div class="card" id="authCard" style="display:none">
+    <h2>访问令牌</h2>
+    <div class="row">
+      <input type="password" id="token" placeholder="输入 netinspectd 访问令牌" autocomplete="off">
+      <button id="login">登录</button>
+      <span id="authStatus" class="muted"></span>
+    </div>
+    <div class="muted" style="margin-top:6px">
+      令牌仅用于换取 HttpOnly 会话 cookie（POST /auth/session），不写入浏览器存储、URL 或日志。
+      也可以直接打开 <code>http://&lt;host&gt;:8377/?token=&lt;令牌&gt;</code> 一次完成换取并清理地址栏。
+    </div>
   </div>
 
   <div class="card">
@@ -75,6 +88,10 @@
     <h2>最近报告</h2>
     <div id="reports" class="muted">加载中…</div>
   </div>
+
+  <div class="row">
+    <button id="logout" class="danger" style="display:none">退出登录</button>
+  </div>
 </div>
 
 <script>
@@ -82,10 +99,49 @@ const $ = (id) => document.getElementById(id);
 let currentTask = null, pollTimer = null, loggedCount = 0;
 
 async function api(path, opts) {
-  const r = await fetch(path, opts);
+  const r = await fetch(path, Object.assign({credentials: "same-origin"}, opts || {}));
   const body = await r.json().catch(() => ({}));
+  if (r.status === 401) {
+    showAuth(body.detail || "需要访问令牌");
+    throw new Error(body.detail || "需要访问令牌（401）");
+  }
   if (!r.ok) throw new Error(body.detail || r.statusText);
   return body;
+}
+function showAuth(msg) {
+  $("authCard").style.display = "";
+  $("authStatus").textContent = msg || "请输入访问令牌";
+  $("logout").style.display = "none";
+}
+function hideAuth() {
+  $("authCard").style.display = "none";
+  $("authStatus").textContent = "";
+  $("logout").style.display = "";
+}
+async function login() {
+  const token = $("token").value;
+  if (!token) { showAuth("请输入访问令牌"); return; }
+  try {
+    const r = await fetch("/auth/session", {
+      method: "POST", credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({token})
+    });
+    const body = await r.json().catch(() => ({}));
+    $("token").value = "";
+    if (!r.ok) { showAuth(body.detail || "访问令牌无效"); return; }
+    hideAuth();
+    refreshAll();
+  } catch (e) {
+    $("token").value = "";
+    showAuth("登录失败：" + e.message);
+  }
+}
+async function logout() {
+  try {
+    await fetch("/auth/logout", {method: "POST", credentials: "same-origin"});
+  } catch (e) {}
+  showAuth("已退出登录");
 }
 function log(line, cls) {
   const el = $("log");
@@ -100,6 +156,7 @@ function esc(s) { const d = document.createElement("td"); d.textContent = String
 async function refreshHealth() {
   try {
     const h = await api("/api/health");
+    hideAuth();
     $("health").innerHTML =
       `<span class="badge ok">● 在线 v${h.version}</span>` +
       `<span class="badge">运行 ${h.uptime}s</span>` +
@@ -177,9 +234,16 @@ async function cancelTask() {
   try { await api("/api/tasks/" + currentTask + "/cancel", {method: "POST"}); } catch (e) {}
 }
 
+function refreshAll() {
+  refreshHealth(); refreshGateways(); refreshReports();
+}
+
 $("start").onclick = startTest;
 $("cancel").onclick = cancelTask;
-refreshHealth(); refreshGateways(); refreshReports();
+$("login").onclick = login;
+$("logout").onclick = logout;
+$("token").addEventListener("keydown", (e) => { if (e.key === "Enter") login(); });
+refreshAll();
 setInterval(refreshHealth, 15000);
 </script>
 </body>

@@ -7,7 +7,9 @@
 
 安全红线（契约 §8）：口令只认 ``--password-env``（环境变量名），**不接受命令行
 明文口令**——明文参数会进 shell history 和 ps 输出。HTTP 模式下口令只走
-POST body；两种模式的对外视图都自动脱敏。
+POST body；两种模式的对外视图都自动脱敏。访问 netinspectd 需要 token：
+``--token`` 或环境变量 ``NETINSPECT_TOKEN``（优先级：环境变量 > --token；
+token 只放进 Authorization 请求头，不进 URL/日志/错误输出）。
 
 用法示例::
 
@@ -25,6 +27,8 @@ POST body；两种模式的对外视图都自动脱敏。
     netinspect-cli tasks / task t0001-ab12cd / cancel t0001-ab12cd
     netinspect-cli reports
     netinspect-cli --local run connectivity --devices devices.txt
+    NETINSPECT_TOKEN='<token>' netinspect-cli status
+    netinspect-cli --token '<token>' status
 """
 from __future__ import annotations
 
@@ -42,10 +46,13 @@ DEFAULT_URL = os.environ.get("NETINSPECTD_URL", "http://127.0.0.1:8377")
 
 # ── HTTP 小客户端（仅标准库） ─────────────────────────────────────────────
 
-def _http(method: str, url: str, body=None, timeout: float = 20.0):
+def _http(method: str, url: str, body=None, timeout: float = 20.0,
+          token: str = ""):
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method,
-                                 headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, json.loads(r.read().decode("utf-8") or "{}")
@@ -58,9 +65,12 @@ def _http(method: str, url: str, body=None, timeout: float = 20.0):
         return 0, {"error": f"无法连接 {url}：{e}"}
 
 
-def _sse_follow(url: str, as_json: bool) -> None:
+def _sse_follow(url: str, as_json: bool, token: str = "") -> None:
     """订阅 SSE 进度流并打印事件（服务端在任务结束后关闭流）。"""
-    req = urllib.request.Request(url, headers={"Accept": "text/event-stream"})
+    headers = {"Accept": "text/event-stream"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=None) as r:
         for raw in r:
             line = raw.decode("utf-8", errors="replace").strip()
@@ -125,7 +135,7 @@ def _run_params(args) -> dict:
 # ── 子命令实现 ────────────────────────────────────────────────────────────
 
 def _cmd_status(args, url: str) -> int:
-    code, body = _http("GET", f"{url}/api/health")
+    code, body = _http("GET", f"{url}/api/health", token=args.token)
     if args.json:
         print(json.dumps(body, ensure_ascii=False))
     elif code == 200:
@@ -137,7 +147,7 @@ def _cmd_status(args, url: str) -> int:
 
 
 def _cmd_simple(args, url: str, path: str) -> int:
-    code, body = _http("GET", f"{url}{path}")
+    code, body = _http("GET", f"{url}{path}", token=args.token)
     if args.json:
         print(json.dumps(body, ensure_ascii=False))
     elif code == 200:
@@ -157,14 +167,14 @@ def _cmd_simple(args, url: str, path: str) -> int:
 
 
 def _cmd_post_json(args, url: str, path: str, body_obj) -> int:
-    code, body = _http("POST", f"{url}{path}", body=body_obj)
+    code, body = _http("POST", f"{url}{path}", body=body_obj, token=args.token)
     print(json.dumps(body, ensure_ascii=False) if args.json
           else f"HTTP {code} {json.dumps(body, ensure_ascii=False)}")
     return 0 if code == 200 else 1
 
 
 def _cmd_delete(args, url: str, path: str) -> int:
-    code, body = _http("DELETE", f"{url}{path}")
+    code, body = _http("DELETE", f"{url}{path}", token=args.token)
     print(json.dumps(body, ensure_ascii=False) if args.json
           else f"HTTP {code} {json.dumps(body, ensure_ascii=False)}")
     return 0 if code == 200 else 1
@@ -199,7 +209,8 @@ def _cmd_run(args, url: str, local) -> int:
             _print_result_summary(task.result, args.json)
         return 0 if task.state == "ok" else 1
 
-    code, body = _http("POST", f"{url}/api/tasks", body={"kind": kind, "params": params})
+    code, body = _http("POST", f"{url}/api/tasks", body={"kind": kind, "params": params},
+                       token=args.token)
     if code != 200:
         print(f"启动失败 HTTP {code}: {body.get('detail') or body.get('error', '')}", file=sys.stderr)
         return 1
@@ -208,10 +219,11 @@ def _cmd_run(args, url: str, local) -> int:
     if not args.follow:
         return 0
     try:
-        _sse_follow(f"{url}/api/tasks/{task_id}/events", args.json)
+        _sse_follow(f"{url}/api/tasks/{task_id}/events", args.json,
+                    token=args.token)
     except (OSError, urllib.error.URLError) as exc:
         print(f"进度流中断：{exc}", file=sys.stderr)
-    code, st = _http("GET", f"{url}/api/tasks/{task_id}")
+    code, st = _http("GET", f"{url}/api/tasks/{task_id}", token=args.token)
     if code == 200:
         if args.json:
             print(json.dumps(st, ensure_ascii=False))
@@ -244,7 +256,7 @@ def _print_result_summary(result, as_json: bool) -> None:
 
 
 def _cmd_tasks(args, url: str) -> int:
-    code, body = _http("GET", f"{url}/api/tasks")
+    code, body = _http("GET", f"{url}/api/tasks", token=args.token)
     if args.json:
         print(json.dumps(body, ensure_ascii=False))
     elif code == 200:
@@ -258,13 +270,13 @@ def _cmd_tasks(args, url: str) -> int:
 
 
 def _cmd_task_detail(args, url: str, task_id: str) -> int:
-    code, body = _http("GET", f"{url}/api/tasks/{task_id}")
+    code, body = _http("GET", f"{url}/api/tasks/{task_id}", token=args.token)
     print(json.dumps(body, ensure_ascii=False, indent=2 if args.json else None))
     return 0 if code == 200 else 1
 
 
 def _cmd_cancel(args, url: str, task_id: str) -> int:
-    code, body = _http("POST", f"{url}/api/tasks/{task_id}/cancel")
+    code, body = _http("POST", f"{url}/api/tasks/{task_id}/cancel", token=args.token)
     print(json.dumps(body, ensure_ascii=False) if args.json else f"已请求取消：{task_id}")
     return 0 if code == 200 else 1
 
@@ -275,6 +287,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="netinspect-cli",
                                 description="Network Inspection Studio 命令行客户端")
     p.add_argument("--url", default=DEFAULT_URL, help=f"守护进程地址（默认 {DEFAULT_URL}）")
+    p.add_argument("--token", default=None,
+                   help="访问令牌（优先级：环境变量 NETINSPECT_TOKEN > --token）")
     p.add_argument("--local", action="store_true", help="进程内直接执行（不连守护进程）")
     p.add_argument("--json", action="store_true", help="输出原始 JSON（脚本集成用）")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -318,6 +332,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    # 与守护进程一致的优先级：环境变量 NETINSPECT_TOKEN > --token
+    args.token = (os.environ.get("NETINSPECT_TOKEN") or args.token or "").strip()
     url = args.url.rstrip("/")
 
     if args.cmd == "status":
