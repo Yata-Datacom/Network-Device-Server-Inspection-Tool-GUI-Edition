@@ -43,6 +43,22 @@
     [--out ...]`；占位 Web 控制台任务导出按钮与报告下载链接（继续用 cookie
     会话、不写 localStorage）；`docs/LINUX_SERVICE.md` §3/§4/§6/§7 同步更新，
     `tests/test_service.py` 增补落盘格式/错误语义/下载校验/重名/缺依赖用例。
+  - **P1 第三项 流量测试落地（netinspectd）**：新增任务类型 `traffic_send` /
+    `traffic_recv`（不新增 HTTP 路由，复用 `POST /api/tasks`，token 鉴权与 SSE
+    进度自动覆盖），经 `engine.base` 复用 v5 `TrafficGenerator`/`Stats`/`TCPServer`，
+    **零复制发包/收包实现**；发送侧统计口径为**只统计发包**（v5 发生器只发不收），
+    `recv_packets`/`loss_packets` 恒 `null` 不编数字，收包/丢包看接收侧任务或对端；
+    `rate=0` 不限速结果带 `unlimited_rate: true`（契约 §8.5 警示）；接收侧
+    `connections` 固定 0（TCPServer 未暴露累计连接数，note 如实说明）；端口被占用、
+    raw socket 无权限（Linux 上 icmp/tcp-syn 需 root/CAP_NET_RAW）→ 任务 `failed` +
+    中文提示，daemon 不崩；参数校验（协议/目标/端口/速率/时长/并发/包长）统一
+    `ValueError` → `failed`，取消靠 `stop_event` 小步轮询 + `finally` 无条件 `stop()`；
+    CLI 新增 `traffic-send` / `traffic-recv` 子命令（提交后轮询到结束，`--json`
+    可用、失败非零退出码、支持 `--local`）；占位 Web 控制台新增「流量测试」卡片
+    （发送/接收模式、rate=0 警示，继续用 HttpOnly cookie 会话、不写 localStorage）；
+    `docs/LINUX_SERVICE.md` §3/§4（新增 §4.2）/§6/§7 同步更新，`tests/test_service.py`
+    增补 11 个用例（TCP/UDP 回环收发、取消、参数校验、权限降级、bind 失败、
+    API 全流程——无 fastapi 环境自动跳过）。
   - `packaging/netinspectd.service` systemd 单元示例。
   - pyproject：新增 `service` extra（fastapi/uvicorn/httpx，仅 Linux 部署需要）、
     入口点 `netinspectd` / `netinspect-cli`；CI 两平台安装 `.[dev,service]`。

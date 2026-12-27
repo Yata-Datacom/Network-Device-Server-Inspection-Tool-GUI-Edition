@@ -69,6 +69,34 @@
   </div>
 
   <div class="card">
+    <h2>流量测试（P1：发送 / 接收）</h2>
+    <div class="row">
+      <label class="muted">模式
+        <select id="trMode" style="padding:6px 8px;border:1px solid var(--line);border-radius:6px">
+          <option value="send">发送</option>
+          <option value="recv">接收</option>
+        </select>
+      </label>
+      <label class="muted" id="trProtoWrap">协议
+        <select id="trProto" style="padding:6px 8px;border:1px solid var(--line);border-radius:6px">
+          <option>udp</option><option>icmp</option><option>tcp</option><option>tcp-syn</option>
+        </select>
+      </label>
+      <input type="text" id="trTarget" placeholder="目标 IP/主机名（发送）" style="min-width:160px">
+      <input type="text" id="trPort" placeholder="端口（如 80 或 80,443）" style="min-width:120px;flex:0 0 120px">
+      <input type="text" id="trRate" placeholder="速率 pps/线程（0=不限速）" value="100" style="min-width:120px;flex:0 0 150px">
+      <input type="text" id="trDuration" placeholder="时长秒 1~60" value="10" style="min-width:100px;flex:0 0 100px">
+      <button id="trStart">开始</button>
+      <button id="trStop" class="danger" disabled>停止</button>
+      <span id="trStatus" class="muted"></span>
+    </div>
+    <div id="trWarn" class="warn" style="display:none;margin-top:8px;font-weight:600">
+      ⚠ rate = 0 为不限速全速发包（单线程约 9.7 万包/秒），会占用大量 CPU——请勿对 localhost/回环或低端设备使用 0（契约 §8.5）。
+    </div>
+    <div id="trStats" class="muted" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card">
     <h2>连通性测试（P0 演示能力）</h2>
     <div class="row">
       <input type="text" id="devfile" placeholder="设备清单文件路径（devices.txt / devices.xlsx）" value="devices.txt">
@@ -268,12 +296,116 @@ async function exportTask(fmt) {
   }
 }
 
+// ── 流量测试（traffic_send / traffic_recv） ────────────────────────────────
+let trTask = null, trTimer = null;
+function trModeChanged() {
+  const send = $("trMode").value === "send";
+  $("trProtoWrap").style.display = send ? "" : "none";
+  $("trTarget").style.display = send ? "" : "none";
+  $("trRate").style.display = send ? "" : "none";
+  trRateWarn();
+}
+function trRateWarn() {
+  const unlimited = $("trMode").value === "send" && $("trRate").value.trim() === "0";
+  $("trWarn").style.display = unlimited ? "" : "none";
+}
+function trSetState(running) {
+  $("trStart").disabled = running; $("trStop").disabled = !running;
+}
+async function startTraffic() {
+  const mode = $("trMode").value;
+  const duration = parseInt($("trDuration").value, 10);
+  if (!Number.isInteger(duration) || duration < 1 || duration > 60) {
+    $("trStatus").textContent = "时长必须是 1~60 的整数"; return;
+  }
+  let kind, params;
+  if (mode === "send") {
+    const protocol = $("trProto").value;
+    const target = $("trTarget").value.trim();
+    const port = $("trPort").value.trim();
+    if (!target) { $("trStatus").textContent = "请填写目标 IP/主机名"; return; }
+    if (protocol !== "icmp" && !port) { $("trStatus").textContent = protocol + " 协议需要端口"; return; }
+    const rate = parseInt($("trRate").value, 10);
+    if (!Number.isInteger(rate) || rate < 0) { $("trStatus").textContent = "速率必须是非负整数"; return; }
+    if (rate === 0 && !confirm("rate = 0 为不限速全速发包，可能打爆本机/低端设备。确定继续？")) return;
+    kind = "traffic_send";
+    params = {protocol, target, rate, duration};
+    if (port) params.port = port;
+  } else {
+    const port = parseInt($("trPort").value, 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      $("trStatus").textContent = "监听端口必须是 1~65535 的整数"; return;
+    }
+    kind = "traffic_recv";
+    params = {port, duration};
+  }
+  $("trStats").textContent = "";
+  try {
+    const t = await api("/api/tasks", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({kind, params})});
+    trTask = t.task_id; trSetState(true);
+    $("trStatus").textContent = "任务 " + trTask + " 运行中…";
+    trTimer = setInterval(pollTraffic, 1000);
+    pollTraffic();
+  } catch (e) { $("trStatus").textContent = "启动失败：" + e.message; }
+}
+async function pollTraffic() {
+  if (!trTask) return;
+  try {
+    const t = await api("/api/tasks/" + trTask);
+    const p = t.progress || {};
+    const live = p.pps !== undefined
+      ? `${p.pps} pps / ${(p.bps / 1e6).toFixed(2)} Mbps`
+      : "";
+    if (t.state === "running" || t.state === "pending") {
+      $("trStatus").textContent = "任务 " + trTask + " 运行中…" + (live ? " · " + live : "");
+      return;
+    }
+    clearInterval(trTimer); trTimer = null; trSetState(false);
+    $("trStatus").textContent = "任务结束：" + t.state + (t.error ? " · " + t.error : "");
+    renderTrafficResult(t.result);
+    refreshHealth();
+  } catch (e) { clearInterval(trTimer); trSetState(false); $("trStatus").textContent = "轮询失败：" + e.message; }
+}
+function renderTrafficResult(res) {
+  if (!res || typeof res !== "object" || !res.stats) { $("trStats").textContent = ""; return; }
+  const s = res.stats;
+  const lines = [];
+  if (res.protocol !== undefined) {
+    lines.push(`协议 ${res.protocol} → ${res.target}${res.port == null ? "" : ":" + res.port}`
+      + ` · 时长 ${res.duration}s · 并发 ${res.concurrency} · 包长 ${res.packet_size}B`
+      + (res.unlimited_rate ? " · ⚠ 不限速（rate=0）" : ""));
+    lines.push(`发包 ${s.sent_packets} 包 / ${s.sent_bytes} 字节 · 平均 ${s.avg_pps} pps / ${s.avg_bps} bps`);
+    lines.push(`收包/丢包：发送侧不统计（为 null），请看接收侧任务或对端`);
+  } else {
+    lines.push(`监听 0.0.0.0:${res.port} · 时长 ${res.duration}s · 连接数 ${res.connections ?? 0}`);
+    lines.push(`收包 ${s.recv_packets} 包 / ${s.recv_bytes} 字节 · 平均 ${s.avg_pps} pps / ${s.avg_bps} bps`);
+  }
+  if (res.note) lines.push("说明：" + res.note);
+  $("trStats").textContent = "";
+  for (const ln of lines) {
+    const div = document.createElement("div");
+    div.textContent = ln;
+    $("trStats").appendChild(div);
+  }
+}
+async function stopTraffic() {
+  if (!trTask) return;
+  try { await api("/api/tasks/" + trTask + "/cancel", {method: "POST"}); } catch (e) {}
+}
+
 function refreshAll() {
   refreshHealth(); refreshGateways(); refreshReports();
 }
 
 $("start").onclick = startTest;
 $("cancel").onclick = cancelTask;
+$("trStart").onclick = startTraffic;
+$("trStop").onclick = stopTraffic;
+$("trMode").onchange = trModeChanged;
+$("trRate").addEventListener("input", trRateWarn);
+trModeChanged();
 $("login").onclick = login;
 $("logout").onclick = logout;
 $("token").addEventListener("keydown", (e) => { if (e.key === "Enter") login(); });

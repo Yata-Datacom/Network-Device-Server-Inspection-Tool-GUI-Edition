@@ -20,6 +20,7 @@ import io
 import json
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -1211,3 +1212,246 @@ def test_api_export_openpyxl_missing_returns_json_not_traceback(tmp_path, monkey
     assert "openpyxl" in body["detail"]
     assert "Traceback" not in r.text
     assert not any(n.endswith(".xlsx") for n in os.listdir(eng.report_dir))
+
+
+# ── 9. 流量测试（traffic_send / traffic_recv，P1；契约 §4 #8/#9） ─────────
+# 只连 127.0.0.1 回环，不碰外网/真实设备；复用 v5 TrafficGenerator/TCPServer
+# （经 HeadlessEngine.base 真实接缝），验证编排/取消/参数校验/权限降级。
+
+def _free_port() -> int:
+    """取一个当前空闲端口（bind 0 后立刻释放）。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _real_manager():
+    from netinspect_service.engine import HeadlessEngine
+    return build_manager(HeadlessEngine())
+
+
+def test_traffic_protocol_normalization():
+    from netinspect_service.tasks import _normalize_protocol
+    assert _normalize_protocol("udp") == ("udp", "UDP")
+    assert _normalize_protocol("TCP") == ("tcp", "TCP")
+    assert _normalize_protocol("tcp-syn") == ("tcp-syn", "TCP SYN")
+    assert _normalize_protocol("tcp_syn") == ("tcp-syn", "TCP SYN")
+    assert _normalize_protocol("TCP SYN") == ("tcp-syn", "TCP SYN")
+    assert _normalize_protocol(" ICMP ") == ("icmp", "ICMP")
+    with pytest.raises(ValueError):
+        _normalize_protocol("smtp")
+    with pytest.raises(ValueError):
+        _normalize_protocol(None)
+
+
+def test_traffic_recv_then_send_tcp_loopback():
+    """recv 真实 TCPServer 监听空闲端口 → send tcp 打 127.0.0.1 同端口 1 秒：
+    接收侧 recv_packets/bytes > 0；发送侧 sent > 0 且 recv/loss 恒为 null。"""
+    mgr = _real_manager()
+    port = _free_port()
+    recv_task = mgr.start("traffic_recv", {"port": port, "duration": 5})
+    # 等监听真正起来再发（runner 在 bind 成功后才发 running 事件）
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if any("开始接收监听" in e.detail for e in mgr.get(recv_task.id).events):
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("traffic_recv 未在 5 秒内进入监听")
+    send_task = mgr.start("traffic_send", {
+        "protocol": "tcp", "target": "127.0.0.1", "port": str(port),
+        "rate": 500, "duration": 1, "packet_size": 64})
+    recv_done = _wait_task(mgr, recv_task.id, timeout=15)
+    send_done = _wait_task(mgr, send_task.id, timeout=15)
+    assert recv_done.state == "ok" and send_done.state == "ok"
+    rs = recv_done.result
+    assert rs["port"] == port and 0 < rs["duration"] <= 6
+    assert rs["stats"]["recv_packets"] > 0 and rs["stats"]["recv_bytes"] > 0
+    assert rs["stats"]["avg_pps"] >= 0 and rs["stats"]["avg_bps"] >= 0
+    sd = send_done.result
+    assert sd["protocol"] == "tcp" and sd["target"] == "127.0.0.1"
+    assert sd["port"] == str(port) and sd["unlimited_rate"] is False
+    assert sd["stats"]["sent_packets"] > 0 and sd["stats"]["sent_bytes"] > 0
+    assert sd["stats"]["recv_packets"] is None       # 发送侧没有收包数据 → null
+    assert sd["stats"]["loss_packets"] is None       # 发送侧没有丢包数据 → null
+    assert "只统计发包" in sd["note"]
+
+
+def test_traffic_send_udp_loopback_and_unlimited_flag():
+    mgr = _real_manager()
+    task = mgr.start("traffic_send", {
+        "protocol": "UDP", "target": "127.0.0.1", "port": str(_free_port()),
+        "rate": 0, "duration": 1})
+    done = _wait_task(mgr, task.id, timeout=15)
+    assert done.state == "ok"
+    assert done.result["stats"]["sent_packets"] > 0
+    assert done.result["unlimited_rate"] is True     # rate=0 → 不限速标志
+    assert done.result["protocol"] == "udp"
+
+
+def test_traffic_recv_cancel_and_port_reusable():
+    """长时长 recv 任务 cancel() → cancelled、1 秒多内结束、端口可重新监听。"""
+    mgr = _real_manager()
+    port = _free_port()
+    task = mgr.start("traffic_recv", {"port": port, "duration": 30})
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if any("开始接收监听" in e.detail for e in mgr.get(task.id).events):
+            break
+        time.sleep(0.05)
+    mgr.cancel(task.id)
+    t_cancel = time.time()
+    done = _wait_task(mgr, task.id, timeout=5)
+    assert done.state == "cancelled"
+    assert done.ended_at - t_cancel < 2.0            # 取消后及时收掉监听线程
+    # 端口随后可重新监听（SO_REUSEADDR + 旧监听 socket 已关）
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.close()
+
+
+def test_traffic_param_validation_failed_tasks():
+    """参数校验统一 ValueError → 任务 failed + 中文错误（不裸 traceback）。"""
+    mgr = _real_manager()
+    port = _free_port()
+    base = {"protocol": "udp", "target": "127.0.0.1", "port": str(port),
+            "duration": 1}
+    cases = [
+        ({k: v for k, v in base.items() if k != "target"}, "target 必填"),
+        ({**base, "duration": 0}, "duration 必须在 1..60"),
+        ({**base, "duration": 61}, "duration 必须在 1..60"),
+        ({**base, "duration": "abc"}, "duration 必须是整数"),
+        ({**base, "protocol": "smtp"}, "协议非法"),
+        ({**base, "concurrency": 0}, "concurrency 必须在 1..16"),
+        ({**base, "concurrency": 17}, "concurrency 必须在 1..16"),
+        ({**base, "packet_size": 0}, "packet_size 必须在 1..65507"),
+        ({**base, "packet_size": 65508}, "packet_size 必须在 1..65507"),
+        ({**base, "port": "abc"}, "端口非法"),
+        ({**base, "port": "70000"}, "端口非法"),
+        ({**base, "port": None}, "port"),                       # udp 缺端口
+        ({**base, "protocol": "tcp", "port": None}, "port"),    # tcp 缺端口
+    ]
+    for params, needle in cases:
+        task = mgr.start("traffic_send", params)
+        done = _wait_task(mgr, task.id)
+        assert done.state == "failed", (params, done.state)
+        assert needle in (done.error or ""), (params, done.error)
+        assert "Traceback" not in (done.error or "")
+
+
+def test_traffic_recv_param_validation():
+    mgr = _real_manager()
+    for params, needle in [({"duration": 5}, "port 必填"),
+                           ({"port": 0, "duration": 5}, "port 必须在 1..65535"),
+                           ({"port": 65536, "duration": 5}, "port 必须在 1..65535"),
+                           ({"port": 8080}, "duration 必填"),
+                           ({"port": 8080, "duration": 61}, "duration 必须在 1..60")]:
+        done = _wait_task(mgr, mgr.start("traffic_recv", params).id)
+        assert done.state == "failed", params
+        assert needle in (done.error or ""), (params, done.error)
+
+
+def test_traffic_send_permission_error_failed_task(monkeypatch):
+    """icmp/tcp-syn raw socket 无权限（PermissionError）→ 任务 failed、
+    中文提示 root/CAP_NET_RAW，daemon 不崩（后续任务照常可跑）。"""
+    from netinspect_service.engine import HeadlessEngine
+    eng = HeadlessEngine()
+    mgr = build_manager(eng)
+
+    def fake_start(self):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(eng.base.TrafficGenerator, "start", fake_start)
+    task = mgr.start("traffic_send", {"protocol": "icmp", "target": "127.0.0.1",
+                                      "duration": 1})
+    done = _wait_task(mgr, task.id)
+    assert done.state == "failed"
+    assert "权限" in done.error
+    assert "root" in done.error and "CAP_NET_RAW" in done.error
+    assert "Traceback" not in done.error
+    # 权限错误不影响其它任务（daemon 存活）：参数校验任务照常跑
+    other = _wait_task(mgr, mgr.start("traffic_recv", {"port": 0,
+                                                       "duration": 1}).id)
+    assert other.state == "failed" and "port" in other.error
+
+
+def test_traffic_recv_bind_failure_failed_task(monkeypatch):
+    """端口被占用（TCPServer.start 对 bind 失败只记日志不抛）→ failed + 中文。"""
+    from netinspect_service.engine import HeadlessEngine
+    eng = HeadlessEngine()
+    mgr = build_manager(eng)
+
+    def fake_start(self):
+        self.log("TCP server bind failed: [WinError 10048] 通常每个套接字地址"
+                 "(协议/网络地址/端口)只允许使用一次")
+        self.running = False        # 与 v5 真实现一致：bind 失败不监听
+
+    monkeypatch.setattr(eng.base.TCPServer, "start", fake_start)
+    done = _wait_task(mgr, mgr.start("traffic_recv", {"port": _free_port(),
+                                                      "duration": 1}).id)
+    assert done.state == "failed"
+    assert "占用" in done.error and "10048" in done.error
+    assert "Traceback" not in done.error
+
+
+def test_traffic_send_tcp_no_listener_still_ok():
+    """TCP 打到无人监听的回环端口：连接被拒属预期现象，任务仍 ok、
+    sent_packets 可为 0（不编数字），不崩溃。"""
+    mgr = _real_manager()
+    task = mgr.start("traffic_send", {"protocol": "tcp", "target": "127.0.0.1",
+                                      "port": str(_free_port()), "rate": 10,
+                                      "duration": 1})
+    done = _wait_task(mgr, task.id, timeout=15)
+    assert done.state == "ok"
+    assert done.result["stats"]["sent_packets"] >= 0
+
+
+def test_cli_parser_traffic_send_recv():
+    args = build_parser().parse_args(
+        ["traffic-send", "--protocol", "tcp-syn", "--target", "127.0.0.1",
+         "--port", "80,443", "--rate", "0", "--duration", "5",
+         "--concurrency", "2", "--packet-size", "128"])
+    assert args.cmd == "traffic-send" and args.protocol == "tcp-syn"
+    assert args.target == "127.0.0.1" and args.port == "80,443"
+    assert args.rate == 0 and args.duration == 5
+    assert args.concurrency == 2 and args.packet_size == 128
+    args = build_parser().parse_args(["traffic-recv", "--port", "8080",
+                                      "--duration", "10"])
+    assert args.cmd == "traffic-recv" and args.port == 8080 and args.duration == 10
+
+
+@requires_fastapi
+def test_api_traffic_send_full_flow(tmp_path):
+    """POST /api/tasks {kind: traffic_send} 走完整 API 流程（带 token，
+    轮询到 ok）；未知 kind 仍 400（不改变现有语义）。"""
+    from netinspect_service.api import create_app
+    from netinspect_service.engine import HeadlessEngine
+    eng = HeadlessEngine()
+    mgr = build_manager(eng)
+    token = "traffic-flow-token"
+    client = TestClient(create_app(manager=mgr, engine=eng, token=token))
+    h = {"Authorization": f"Bearer {token}"}
+    r = client.post("/api/tasks", json={
+        "kind": "traffic_send",
+        "params": {"protocol": "udp", "target": "127.0.0.1",
+                   "port": str(_free_port()), "rate": 100, "duration": 1}},
+        headers=h)
+    assert r.status_code == 200
+    task_id = r.json()["task_id"]
+    st = {}
+    for _ in range(200):
+        st = client.get(f"/api/tasks/{task_id}", headers=h).json()
+        if st["ended_at"] is not None:
+            break
+        time.sleep(0.05)
+    assert st["state"] == "ok"
+    assert st["result"]["stats"]["sent_packets"] > 0
+    assert st["result"]["stats"]["recv_packets"] is None
+    assert st["result"]["stats"]["loss_packets"] is None
+    # 无 token → 401（新 kind 自动被鉴权中间件覆盖）
+    r = client.post("/api/tasks", json={"kind": "traffic_send", "params": {}})
+    assert r.status_code == 401
+    # 未知 kind 仍 400
+    r = client.post("/api/tasks", json={"kind": "nope", "params": {}}, headers=h)
+    assert r.status_code == 400

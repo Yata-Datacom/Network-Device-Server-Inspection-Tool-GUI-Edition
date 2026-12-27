@@ -442,6 +442,230 @@ def make_baseline_runner(engine):
     return run
 
 
+# ── 运行器：流量测试（发送/接收）（P1；契约 §4 #8/#9） ─────────────────────
+# 复用 v5 的 TrafficGenerator/Stats/TCPServer（经 engine.base），零复制；
+# 取消 = task.stop_event 小步轮询 + finally 无条件 stop()。
+
+_TRAFFIC_PROTOCOLS = {
+    "udp": "UDP",
+    "icmp": "ICMP",
+    "tcp": "TCP",
+    "tcp-syn": "TCP SYN",
+}
+
+
+def _normalize_protocol(raw) -> tuple:
+    """协议别名归一 → (规范 key, v5 协议名)。大小写不敏感，且接受
+    tcp_syn / 'TCP SYN' 等写法；其它值抛 ValueError（→ 任务 failed）。"""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("protocol 必填（udp / icmp / tcp / tcp-syn）")
+    key = raw.strip().lower().replace("_", "-").replace(" ", "-")
+    if key not in _TRAFFIC_PROTOCOLS:
+        raise ValueError(f"协议非法: {raw}（支持: udp / icmp / tcp / tcp-syn）")
+    return key, _TRAFFIC_PROTOCOLS[key]
+
+
+def _traffic_int(value, name: str, lo: int, hi: int,
+                 required: bool = True, default: Optional[int] = None) -> int:
+    """整数参数校验（严格：bool/非整数浮点/非法字符串都视为参数错误）。"""
+    if value is None:
+        if required:
+            raise ValueError(f"{name} 必填")
+        return default
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError(f"{name} 必须是整数: {value}")
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} 必须是整数: {value}") from None
+    if not lo <= v <= hi:
+        raise ValueError(f"{name} 必须在 {lo}..{hi} 范围内: {value}")
+    return v
+
+
+def _traffic_resolve_target(raw) -> str:
+    """目标必须是 IP 或可解析主机名；解析失败抛 ValueError（不抛 traceback）。"""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("target 必填（IP 或主机名）")
+    target = raw.strip()
+    try:
+        socket.inet_pton(socket.AF_INET, target)
+        return target
+    except OSError:
+        pass
+    try:
+        return socket.gethostbyname(target)
+    except (socket.gaierror, UnicodeError, OSError) as exc:
+        raise ValueError(f"目标主机无法解析: {target}（{exc}）") from None
+
+
+def make_traffic_send_runner(engine):
+    """流量发送压测（契约 §4 #8）：v5 TrafficGenerator 按 duration 秒发包，
+    到点/取消后 stop() 并收集 Stats。**发送侧只发不收**——结果里
+    recv_packets/loss_packets 恒为 null（不编数字），收包/丢包看接收侧
+    任务（traffic_recv）或对端。"""
+
+    def run(task: TaskState, params: dict, emit) -> dict:
+        protocol, protocol_v5 = _normalize_protocol(params.get("protocol"))
+        target_ip = _traffic_resolve_target(params.get("target"))
+        rate = _traffic_int(params.get("rate", 100), "rate", 0, 10 ** 9,
+                            required=False, default=100)
+        duration = _traffic_int(params.get("duration"), "duration", 1, 60)
+        concurrency = _traffic_int(params.get("concurrency", 1), "concurrency",
+                                   1, 16, required=False, default=1)
+        packet_size = _traffic_int(params.get("packet_size", 64), "packet_size",
+                                   1, 65507, required=False, default=64)
+        port_echo = params.get("port")
+        port_str = ""
+        if protocol != "icmp":
+            if port_echo is None or str(port_echo).strip() == "":
+                raise ValueError(f"{protocol} 协议必须提供 port（如 80 或 '80,443'）")
+            port_str = str(port_echo).strip()
+            ports, desc = engine.base.parse_ports(port_str)
+            if not ports:
+                raise ValueError(f"端口非法: {port_echo}（{desc}）")
+        logs: List[str] = []
+
+        def _log(msg) -> None:
+            logs.append(str(msg))
+            emit("log", detail=str(msg)[:300])
+
+        gen = engine.base.TrafficGenerator(
+            target_ip, port_str, protocol_v5, concurrency, packet_size, rate,
+            log_callback=_log)
+        task.progress["total"] = duration
+        emit("task", "running",
+             detail=f"开始发送压测 · {protocol} → {target_ip}"
+                    + (f":{port_str}" if port_str else "")
+                    + f" · {duration}s · 速率 {rate if rate else '不限速'} pps/线程")
+        started = time.perf_counter()
+        last_tick = started
+        try:
+            try:
+                gen.start()
+            except PermissionError as exc:
+                raise RuntimeError(
+                    f"{protocol} 发包权限不足：raw socket 需要特权"
+                    f"（Linux: root 或 CAP_NET_RAW；Windows: 管理员）— {exc}") from exc
+            while True:
+                now = time.perf_counter()
+                elapsed = now - started
+                if elapsed >= duration or task.stop_event.is_set():
+                    break
+                if now - last_tick >= 1.0:
+                    # 复用 v5 Stats.tick/snapshot 出实时速率（progress + 事件）
+                    gen.stats.tick(now - last_tick)
+                    last_tick = now
+                    pps, bps, pkts, _byts = gen.stats.snapshot()
+                    task.progress["done"] = min(int(elapsed), duration)
+                    task.progress["pps"] = round(pps, 1)
+                    task.progress["bps"] = round(bps, 1)
+                    emit("log", detail=f"已运行 {elapsed:.0f}s · 已发 {pkts} 包 · "
+                                       f"{pps:.0f} pps / {bps / 1e6:.2f} Mbps")
+                time.sleep(0.2)
+        finally:
+            # 取消/异常/权限错误都必须收掉发包线程，不留残余
+            try:
+                gen.stop()
+            except Exception:
+                pass
+        elapsed = time.perf_counter() - started
+        if gen.stats.total_packets == 0 and any(
+                w in m for m in logs for w in ("权限", "管理员", "permission", "denied")):
+            raise RuntimeError(
+                f"{protocol} 发包未产生任何数据包，疑似权限不足："
+                f"raw socket 需要 root 或 CAP_NET_RAW（Linux）/ 管理员（Windows）")
+        pkts, byts = gen.stats.total_packets, gen.stats.total_bytes
+        stats = {"sent_packets": pkts, "sent_bytes": byts,
+                 "recv_packets": None, "loss_packets": None,
+                 "avg_pps": round(pkts / elapsed, 2) if elapsed > 0 else 0.0,
+                 "avg_bps": round(byts / elapsed, 2) if elapsed > 0 else 0.0}
+        emit("task", "cancelled" if task.stop_event.is_set() else "ok",
+             detail=f"发送结束 · {pkts} 包 · 平均 {stats['avg_pps']} pps")
+        return {"protocol": protocol, "target": target_ip,
+                "port": None if protocol == "icmp" else port_echo,
+                "rate": rate, "duration": round(elapsed, 2),
+                "concurrency": concurrency, "packet_size": packet_size,
+                "stats": stats, "unlimited_rate": rate == 0,
+                "note": "发送侧只统计发包（TrafficGenerator 只发不收）；"
+                        "recv_packets/loss_packets 为 null，收包/丢包请看接收侧"
+                        "任务（traffic_recv）或对端统计"}
+
+    return run
+
+
+def make_traffic_recv_runner(engine):
+    """流量接收监听（契约 §4 #9）：v5 TCPServer 在 0.0.0.0:port 监听
+    duration 秒后 stop() 并出统计。端口被占用（TCPServer.start() 对 bind
+    失败只记日志不抛异常）→ 任务 failed + 中文提示，不裸 traceback。"""
+
+    def run(task: TaskState, params: dict, emit) -> dict:
+        port = _traffic_int(params.get("port"), "port", 1, 65535)
+        duration = _traffic_int(params.get("duration"), "duration", 1, 60)
+        logs: List[str] = []
+
+        def _log(msg) -> None:
+            logs.append(str(msg))
+            emit("log", detail=str(msg)[:300])
+
+        srv = engine.base.TCPServer(port, log_callback=_log)
+        srv.start()
+        if not srv.running:
+            detail = logs[-1] if logs else "bind 失败"
+            raise RuntimeError(
+                f"无法监听 0.0.0.0:{port}（端口可能已被占用）：{detail}")
+        task.progress["total"] = duration
+        emit("task", "running",
+             detail=f"开始接收监听 · 0.0.0.0:{port} · {duration}s")
+        started = time.perf_counter()
+        last_tick = started
+        try:
+            while not task.stop_event.is_set():
+                now = time.perf_counter()
+                if now - started >= duration:
+                    break
+                time.sleep(0.2)
+                now = time.perf_counter()
+                if now - last_tick >= 1.0:
+                    srv.stats.tick(now - last_tick)
+                    last_tick = now
+                    pps, bps, pkts, _byts = srv.stats.snapshot()
+                    task.progress["done"] = min(int(now - started), duration)
+                    task.progress["pps"] = round(pps, 1)
+                    task.progress["bps"] = round(bps, 1)
+                    emit("log", detail=f"已运行 {now - started:.0f}s · 已收 {pkts} 包 · "
+                                       f"{pps:.0f} pps / {bps / 1e6:.2f} Mbps")
+        finally:
+            # 取消/异常也必须收掉监听与客户端线程
+            try:
+                srv.stop()
+            except Exception:
+                pass
+            # v5 TCPServer.stop() 只关 socket 不 join 接收线程；Linux 上阻塞在
+            # accept() 的线程还要等 0.5s 超时才释放监听 fd，这里显式等它退出，
+            # 保证任务结束后端口立刻可复用（WSL 实测不带这行会 EADDRINUSE）。
+            th = getattr(srv, "server_thread", None)
+            if th is not None and th.is_alive():
+                th.join(timeout=2.0)
+        elapsed = time.perf_counter() - started
+        final_now = time.perf_counter()
+        if final_now > last_tick:
+            srv.stats.tick(final_now - last_tick)
+        _pps, _bps, pkts, byts = srv.stats.snapshot()
+        emit("task", "cancelled" if task.stop_event.is_set() else "ok",
+             detail=f"接收结束 · {pkts} 包 / {byts} 字节")
+        return {"port": port, "duration": round(elapsed, 2),
+                "connections": 0,
+                "note": "TCPServer 未暴露累计连接数字段（client_threads 仅反映"
+                        "当前存活连接线程），connections 固定为 0；收包统计按"
+                        "应用层净荷字节计",
+                "stats": {"recv_packets": pkts, "recv_bytes": byts,
+                          "avg_pps": round(pkts / elapsed, 2) if elapsed > 0 else 0.0,
+                          "avg_bps": round(byts / elapsed, 2) if elapsed > 0 else 0.0}}
+
+    return run
+
+
 # ── 管理器装配 ────────────────────────────────────────────────────────────
 
 def build_manager(engine=None) -> TaskManager:
@@ -453,6 +677,8 @@ def build_manager(engine=None) -> TaskManager:
     mgr.register("inspect_batch", make_inspect_runner(engine))
     mgr.register("backup", make_backup_runner(engine))
     mgr.register("baseline", make_baseline_runner(engine))
+    mgr.register("traffic_send", make_traffic_send_runner(engine))
+    mgr.register("traffic_recv", make_traffic_recv_runner(engine))
     return mgr
 
 

@@ -66,12 +66,13 @@
 | **P0（已落地）** | 连通性测试、单机巡检、批量巡检、配置备份、配置基线；本地操作：网关/模板/档案 CRUD/预设 CRUD/报告列表/健康检查 | ✅ |
 | **P1（已落地·第一项）** | **token 鉴权**：全部 `/api/*`（含 SSE）强制校验；`NETINSPECT_TOKEN` > `--token` > 自动生成；`--host 0.0.0.0` 无 token 拒绝启动；CLI/Web 控制台配套 | ✅ |
 | **P1（已落地·第二项）** | **报告导出 API**：`POST /api/reports/export`（巡检 html/csv/xlsx、连通性 csv，经 `engine.py` 适配层复用引擎 `generate_*_report`，零业务逻辑复制）+ `GET /api/reports/{name}` 白名单校验/附件下载；CLI `export`、占位 Web 控制台导出按钮与下载链接 | ✅ |
-| P1（其余规划） | 流量测试（发送/接收）、安全核查、主动探测、环路在线两轮采样、known_hosts 管理 | 📋 |
+| **P1（已落地·第三项）** | **流量测试（发送/接收）**：新增任务类型 `traffic_send` / `traffic_recv`（不新增 HTTP 路由，复用 `POST /api/tasks`，token 鉴权与 SSE 进度自动覆盖），经 `engine.base` 复用 v5 `TrafficGenerator`/`Stats`/`TCPServer`，零复制发包/收包实现。**发送侧统计口径：只统计发包**（v5 发生器只发不收），`recv_packets`/`loss_packets` 恒为 `null`（不编数字），收包/丢包看接收侧任务或对端；`rate=0` 不限速时结果带 `unlimited_rate: true`（契约 §8.5 要求警示）。接收侧 `connections` 固定 0（TCPServer 未暴露累计连接数，note 如实说明）。端口被占用、raw socket 无权限（Linux 上 icmp/tcp-syn 需 root 或 `CAP_NET_RAW`）→ 任务 `failed` + 中文提示，daemon 不崩；参数校验统一 `ValueError` → `failed`。CLI `traffic-send`/`traffic-recv`、占位 Web 控制台「流量测试」卡片（rate=0 警示、继续用 cookie 会话） | ✅ |
+| P1（其余规划） | 安全核查、主动探测、环路在线两轮采样、known_hosts 管理 | 📋 |
 | P2（规划） | 环路离线分析 API 化、GUI 连接 daemon（共享任务视图）、定时任务（cron 表达式内置） | 📋 |
 
 任务类型名（`POST /api/tasks` 的 `kind`）：`connectivity` / `inspect_single` /
-`inspect_batch` / `backup` / `baseline`。参数与结果结构见契约 §3/§4 与
-`tests/test_service.py` 的用例（活文档）。
+`inspect_batch` / `backup` / `baseline` / `traffic_send` / `traffic_recv`。
+参数与结果结构见契约 §3/§4、本文 §4.2 与 `tests/test_service.py` 的用例（活文档）。
 
 ## 4. API 速查
 
@@ -162,6 +163,64 @@ curl -OJ -H "Authorization: Bearer $NETINSPECT_TOKEN" \
 `GET /api/reports` 保持原有字段（`name/bytes/mtime/mtime_str`）向后兼容，并补充
 `size`（与导出响应一致）。
 
+### 4.2 流量测试任务（P1 第三项；契约 §4 #8/#9）
+
+不新增路由——`traffic_send` / `traffic_recv` 只是 `POST /api/tasks` 的两个新
+`kind`（token 鉴权、SSE 进度流、取消端点自动覆盖；未知 `kind` 仍 400）。
+发包/收包实现 100% 复用 v5 `TrafficGenerator`/`Stats`/`TCPServer`（经
+`engine.base`），服务层只做编排。
+
+**`traffic_send`（发送压测）** `params`：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `protocol` | str | 是 | `udp` / `icmp` / `tcp` / `tcp-syn`（大小写不敏感，也接受 `tcp_syn` / `TCP SYN`，归一映射到 v5 的 `UDP/ICMP/TCP/TCP SYN`）；其它值 → 参数错误 |
+| `target` | str | 是 | IP 或主机名；主机名经 `socket.gethostbyname` 解析，解析失败 → 参数错误（不抛 traceback） |
+| `port` | int/str | udp/tcp/tcp-syn 必填 | `80` / `"80,443"` / `"100-200"` 等写法交 v5 `parse_ports` 解析；`icmp` 忽略 |
+| `rate` | int | 否（默认 100） | 每线程每秒发包数；`0` = 不限速（结果带 `unlimited_rate: true`；契约 §8.5 警示） |
+| `duration` | int | 是 | 秒，`1..60`（超出/非法 → 参数错误，不静默截断） |
+| `concurrency` | int | 否（默认 1） | `1..16` |
+| `packet_size` | int | 否（默认 64） | `1..65507` |
+
+结果（`task.result`）示例：
+
+```json
+{
+  "protocol": "tcp-syn", "target": "192.0.2.1", "port": "80,443",
+  "rate": 100, "duration": 10.02, "concurrency": 1, "packet_size": 64,
+  "stats": {"sent_packets": 1003, "sent_bytes": 64192,
+            "recv_packets": null, "loss_packets": null,
+            "avg_pps": 100.1, "avg_bps": 6406.4},
+  "unlimited_rate": false,
+  "note": "发送侧只统计发包（TrafficGenerator 只发不收）；recv_packets/loss_packets 为 null，收包/丢包请看接收侧任务（traffic_recv）或对端统计"
+}
+```
+
+**统计口径（发送侧）**：只发不收——`recv_packets`/`loss_packets` 恒为 `null`
+（没有的数据不编数字），收包/丢包看接收侧任务或对端；`duration` 是实际运行
+秒数（float，2 位）；`protocol` 为归一后的小写规范值（如 `tcp-syn`），
+`target` 为实际发往的 IP，`port` 原样回显（icmp 为 `null`）。
+
+**`traffic_recv`（接收监听）** `params`：`port`（必填，`1..65535`）、
+`duration`（必填，`1..60`）。在 `0.0.0.0:port` 监听，结果：
+
+```json
+{
+  "port": 8080, "duration": 30.01, "connections": 0,
+  "note": "TCPServer 未暴露累计连接数字段（client_threads 仅反映当前存活连接线程），connections 固定为 0；收包统计按应用层净荷字节计",
+  "stats": {"recv_packets": 1520, "recv_bytes": 978432,
+            "avg_pps": 50.6, "avg_bps": 32584.3}
+}
+```
+
+错误语义：端口被占用（v5 `TCPServer.start()` 对 bind 失败只记日志不抛异常，
+服务层检测后转译为）→ 任务 `failed` + 中文提示（含端口/占用），不裸 traceback；
+`icmp`/`tcp-syn` 在 Linux 上 raw socket 无权限（`PermissionError`，非 root）→
+任务 `failed` + 中文提示（需要 root 或 `CAP_NET_RAW`），daemon 不崩、其它任务
+不受影响。两个 kind 均支持取消（`stop_event` 小步轮询 → v5 `stop()`，`finally`
+无条件调用，取消/异常/权限错误都不留发包/监听线程）；参数校验错误统一
+`ValueError` → 现有 `TaskManager` 的 `failed` 语义（中文错误信息）。
+
 ## 5. 部署
 
 ### 5.1 手动运行（开发/试用）
@@ -249,6 +308,8 @@ netinspect-cli run single --host 192.0.2.1 --devtype huawei --user admin \
 netinspect-cli run backup --devices devices.txt
 netinspect-cli run baseline --devices devices.txt --save
 netinspect-cli tasks / task <id> / cancel <id>
+netinspect-cli traffic-send --protocol tcp --target 192.0.2.1 --port 80,443 --duration 10
+netinspect-cli traffic-recv --port 8080 --duration 30
 netinspect-cli export --task t0001-ab12cd --format html
 netinspect-cli export --task t0001-ab12cd --format csv --out ./report.csv
 netinspect-cli --json export --task t0001-ab12cd --format xlsx --out ./reports/
@@ -293,8 +354,9 @@ localStorage/sessionStorage，页面后续 fetch 与 EventSource 均通过 cooki
 | WSL 端到端 token 鉴权（`netinspectd` 真进程） | ✅ 逐项实测（2026-12-27）：无 token `/api/health` 401、错 token 401、正确 Bearer 200、`X-API-Token` 200、无 token `POST /api/tasks` 401；SSE 无 token 401 / 带 token 200；`GET /` 200；`/?token=` 303 + 下发 HttpOnly cookie 后 `/api/health` 200；访问日志与 token 查询串脱敏（`token=***`），日志中 grep token 明文 0 命中；`--host 0.0.0.0` 无 token 退出码 2；回环无 token 自动生成（43 字符）仅 stdout 一次且可用；`--token-file` 权限 600 内容一致 |
 | WSL 端到端：daemon 启动 → health/网关 → CLI 启动连通性任务 → SSE 进度 → 结果落盘 → 占位页面可访问 → 档案明文不落盘 | ✅ 逐项实测（2026-12-27）：health `{ok:true,version:6.5.0,5 能力}`；网关 `172.25.x.1`（WSL NAT 网关）；`POST /api/profiles` → `{"saved":"E2E","kind":"file"}` 且 `v5/profiles.json` 中 grep 明文口令 0 命中、返回视图脱敏为 `******`；`POST /api/tasks connectivity` → 任务 ok、设备级 `端口不通`（read-only 事实）；SSE 回放 4 条事件；`GET /` 200（8548 B）；`netinspect-cli status/gateways/--local run` 均正常；未知 `kind` 返回 400 |
 | 报告导出 API（P1 第二项，Windows 实测） | ✅ 全量 pytest 361 项（2026-12-27 合并上游后重跑）：`.venv-build` 无 fastapi 时 345 通过 / 16 跳过 / 0 失败；WSL xvfb + fastapi/httpx 下 361 项全通过 / 0 跳过。新增 13 个用例覆盖：三格式导出落盘（CSV BOM+固定表头、HTML 转义、xlsx Summary/Details 两表与告警浅橙高亮）、任务不存在 404 / 未完成/失败/取消 409 / 非法 format 400 / connectivity 非 csv 400、下载 200+`Content-Disposition`+按扩展名 Content-Type / `../` 与 `a/b` 与空名 400 / 不存在 404 / 无 token 401、同秒重名追加 `_1/_2` 不覆盖、openpyxl 缺失 JSON 明确报错无 traceback、CLI `export`（含 `--out` 下载与 `--json`）；ruff All checks passed |
+| 流量测试 API（P1 第三项，Windows 实测） | ✅ 全量 pytest 372 项（2026-12-28，`.venv-build` Python 3.11）：355 通过 / 17 跳过 / 0 失败（17 跳过均为缺 fastapi 的 API 用例，含新增 1 个 traffic API 用例；WSL 装 `.[dev,service]` 后应全跑）。新增 11 个用例实测：TCP 回环 recv+send（接收侧 `recv_packets>0` 且 `recv_bytes>0`；发送侧 `sent_packets>0`、`recv_packets`/`loss_packets` 为 `null`）、UDP 回环发送 `sent_packets>0`、`rate=0` → `unlimited_rate: true`、取消 30s `traffic_recv`（`cancelled`、约 1s 内结束、端口随后可重新监听）、参数校验 13+5 项（缺 target / duration=0/61/非整数 / protocol=smtp / concurrency=0/17 / packet_size 越界 / 端口非法 / 缺端口 → 均 `failed` + 中文错误、无 traceback）、monkeypatch `TrafficGenerator.start` 抛 `PermissionError` → `failed` 且错误含 root/CAP_NET_RAW 提示、后续任务不受影响、TCPServer bind 失败（端口占用）→ `failed` + 「占用」提示、TCP 打无监听端口仍 `ok`（不编数字）；CLI `--local` 实测：udp 1s 发 299 包/19136 字节（平均 298 pps）、`TCP_SYN` 归一为 `tcp-syn` 发 99 包、非法协议退出码 1；ruff All checks passed |
 | ruff（`ruff check .`，门禁 E9/F/B 已随上游合入） | ✅ All checks passed（`netinspect_service/api.py` 8 处 B904 已补 `from exc` / `from None`） |
 | systemd 真机部署 | ⏳ 待 Linux 环境验证（单元文件为示例模板） |
-| P1 能力（token 鉴权 + 报告导出 API） | ✅ 均已落地（其余 P1：流量/安全/探测/环路/known_hosts 📋） |
+| P1 能力（token 鉴权 + 报告导出 API + 流量测试） | ✅ 均已落地（其余 P1：安全/探测/环路/known_hosts 📋） |
 
 > 本文档与代码不一致时，以代码为准并回来修文档（与契约 §11 同一约定）。
