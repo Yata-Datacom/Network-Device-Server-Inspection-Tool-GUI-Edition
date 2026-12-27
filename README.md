@@ -367,7 +367,7 @@ cd v5 && python -m PyInstaller --clean --noconfirm NetworkInspectionV5.spec
 - Once installed you can also start it via the console entry point: `net-inspect`
 - ⚠️ **The dependency must be pinned to `paramiko>=3.5,<4`**: old devices only support `ssh-rsa`, and paramiko 4/5 removed that implementation
 - Ring alert thresholds/keywords live in `rules.yaml` (no repackaging needed); the detection logic is in `ring_rules.py`
-- CI: `.github/workflows/ci.yml` (pytest on Windows, ruff on Linux);
+- CI: `.github/workflows/ci.yml` (pytest on Windows and on Linux under xvfb, ruff `E9/F/B` gate);
   `.github/workflows/build.yml` (push a tag or run it manually → V3/V5 exe artifacts)
 - The version number lives in **two places**, `pyproject.toml` and `net_inspect_gui.__version__`, and the two must stay in sync
 

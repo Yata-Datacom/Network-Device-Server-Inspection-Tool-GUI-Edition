@@ -257,7 +257,7 @@ def create_app(manager: Optional[TaskManager] = None,
         try:
             return {"gateways": op_gateways(engine)}
         except Exception as exc:
-            raise HTTPException(500, str(exc))
+            raise HTTPException(500, str(exc)) from exc
 
     @app.get("/api/templates")
     def templates(vendor: str = ""):
@@ -272,7 +272,7 @@ def create_app(manager: Optional[TaskManager] = None,
         try:
             return op_profile_save(engine, p.model_dump())
         except ValueError as exc:
-            raise HTTPException(400, str(exc))
+            raise HTTPException(400, str(exc)) from exc
 
     @app.delete("/api/profiles/{name}")
     def profiles_delete(name: str):
@@ -287,7 +287,7 @@ def create_app(manager: Optional[TaskManager] = None,
         try:
             return op_preset_save(engine, p.model_dump())
         except ValueError as exc:
-            raise HTTPException(400, str(exc))
+            raise HTTPException(400, str(exc)) from exc
 
     @app.delete("/api/presets/{name}")
     def presets_delete(name: str):
@@ -328,9 +328,9 @@ def create_app(manager: Optional[TaskManager] = None,
         try:
             task = manager.start(req.kind, req.params)
         except KeyError as exc:
-            raise HTTPException(400, str(exc))
+            raise HTTPException(400, str(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(400, str(exc))
+            raise HTTPException(400, str(exc)) from exc
         return {"task_id": task.id, "state": task.state}
 
     @app.get("/api/tasks")
@@ -342,14 +342,14 @@ def create_app(manager: Optional[TaskManager] = None,
         try:
             return manager.get(task_id).public()
         except KeyError:
-            raise HTTPException(404, f"任务不存在: {task_id}")
+            raise HTTPException(404, f"任务不存在: {task_id}") from None
 
     @app.get("/api/tasks/{task_id}/events")
     def task_events(task_id: str):
         try:
             task = manager.get(task_id)
         except KeyError:
-            raise HTTPException(404, f"任务不存在: {task_id}")
+            raise HTTPException(404, f"任务不存在: {task_id}") from None
 
         def stream():
             idx = 0
@@ -371,12 +371,12 @@ def create_app(manager: Optional[TaskManager] = None,
         try:
             return manager.cancel(task_id)
         except KeyError:
-            raise HTTPException(404, f"任务不存在: {task_id}")
+            raise HTTPException(404, f"任务不存在: {task_id}") from None
 
     # ── 占位 Web 控制台 ─────────────────────────────────────────────────
     @app.get("/", include_in_schema=False)
     def index(request: Request):
-        # 兼容参考 dsh 的用法：/?token=<令牌> → 校验后换 HttpOnly cookie 并 303 清理 URL
+        # 兼容 ?token=<令牌> 的浏览器用法：/?token=… → 校验后换 HttpOnly cookie 并 303 清理 URL
         provided = request.query_params.get("token")
         if provided is not None:
             if not _token_matches(provided):

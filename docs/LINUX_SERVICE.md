@@ -271,7 +271,7 @@ HTTP 模式下 token 只放进 `Authorization: Bearer` 请求头，不会出现�
 
 浏览器打开 `http://<host>:8377/` 后在页面输入访问令牌登录；也可以直接打开
 `http://<host>:8377/?token=<令牌>`——服务端校验后设置 HttpOnly 会话 cookie 并
-303 重定向到 `/` 清理地址栏（参考 dsh 的 `?token=` 用法）。令牌不写入
+303 重定向到 `/` 清理地址栏。令牌不写入
 localStorage/sessionStorage，页面后续 fetch 与 EventSource 均通过 cookie 鉴权。
 当前为**占位页面**（验证 API 连通、任务启动/
 进度/取消/结果渲染的最小实现；任务成功后显示 HTML/CSV/XLSX 导出按钮，最近报告
@@ -288,12 +288,12 @@ localStorage/sessionStorage，页面后续 fetch 与 EventSource 均通过 cooki
 
 | 项 | 状态 |
 |---|---|
-| 全量 pytest（Windows，Python 3.14，service extra 缺失） | ✅ 341 项：331 通过 / 10 跳过 / 0 失败（2026-12-27） |
-| WSL Debian 13 / Python 3.13：全量 pytest（xvfb，装 `.[dev,service]`） | ✅ 354 项全通过、0 跳过、0 失败（2026-12-27，含报告导出 13 项新用例） |
+| 全量 pytest（Windows，Python 3.14，service extra 缺失） | ✅ 361 项：345 通过 / 16 跳过 / 0 失败（2026-12-27，合并上游后重跑） |
+| WSL Debian 13 / Python 3.13：全量 pytest（xvfb，装 `.[dev,service]`） | ✅ 361 项全通过、0 跳过、0 失败（2026-12-27，含报告导出 13 项、Linux 适配与环路回归新用例） |
 | WSL 端到端 token 鉴权（`netinspectd` 真进程） | ✅ 逐项实测（2026-12-27）：无 token `/api/health` 401、错 token 401、正确 Bearer 200、`X-API-Token` 200、无 token `POST /api/tasks` 401；SSE 无 token 401 / 带 token 200；`GET /` 200；`/?token=` 303 + 下发 HttpOnly cookie 后 `/api/health` 200；访问日志与 token 查询串脱敏（`token=***`），日志中 grep token 明文 0 命中；`--host 0.0.0.0` 无 token 退出码 2；回环无 token 自动生成（43 字符）仅 stdout 一次且可用；`--token-file` 权限 600 内容一致 |
-| WSL 端到端：daemon 启动 → health/网关 → CLI 启动连通性任务 → SSE 进度 → 结果落盘 → 占位页面可访问 → 档案明文不落盘 | ✅ 逐项实测（2026-12-27）：health `{ok:true,version:6.5.0,5 能力}`；网关 `172.25.48.1`；`POST /api/profiles` → `{"saved":"E2E","kind":"file"}` 且 `v5/profiles.json` 中 grep 明文口令 0 命中、返回视图脱敏为 `******`；`POST /api/tasks connectivity` → 任务 ok、设备级 `端口不通`（read-only 事实）；SSE 回放 4 条事件；`GET /` 200（8548 B）；`netinspect-cli status/gateways/--local run` 均正常；未知 `kind` 返回 400 |
-| 报告导出 API（P1 第二项，Windows 实测） | ✅ 全量 pytest 354 项：`.venv-build` 无 fastapi 时 339 通过 / 15 跳过 / 0 失败；另注入 fastapi 0.133.1 + httpx 0.28.1 运行全量 354 项全通过 / 0 跳过（2026-12-27）。新增 13 个用例覆盖：三格式导出落盘（CSV BOM+固定表头、HTML 转义、xlsx Summary/Details 两表与告警浅橙高亮）、任务不存在 404 / 未完成/失败/取消 409 / 非法 format 400 / connectivity 非 csv 400、下载 200+`Content-Disposition`+按扩展名 Content-Type / `../` 与 `a/b` 与空名 400 / 不存在 404 / 无 token 401、同秒重名追加 `_1/_2` 不覆盖、openpyxl 缺失 JSON 明确报错无 traceback、CLI `export`（含 `--out` 下载与 `--json`）；ruff All checks passed |
-| ruff（`netinspect_service/`、`tests/test_service.py`） | ✅ All checks passed（仓库其余 27 条 F541/F841/F401 为历史遗留文件，未新增） |
+| WSL 端到端：daemon 启动 → health/网关 → CLI 启动连通性任务 → SSE 进度 → 结果落盘 → 占位页面可访问 → 档案明文不落盘 | ✅ 逐项实测（2026-12-27）：health `{ok:true,version:6.5.0,5 能力}`；网关 `172.25.x.1`（WSL NAT 网关）；`POST /api/profiles` → `{"saved":"E2E","kind":"file"}` 且 `v5/profiles.json` 中 grep 明文口令 0 命中、返回视图脱敏为 `******`；`POST /api/tasks connectivity` → 任务 ok、设备级 `端口不通`（read-only 事实）；SSE 回放 4 条事件；`GET /` 200（8548 B）；`netinspect-cli status/gateways/--local run` 均正常；未知 `kind` 返回 400 |
+| 报告导出 API（P1 第二项，Windows 实测） | ✅ 全量 pytest 361 项（2026-12-27 合并上游后重跑）：`.venv-build` 无 fastapi 时 345 通过 / 16 跳过 / 0 失败；WSL xvfb + fastapi/httpx 下 361 项全通过 / 0 跳过。新增 13 个用例覆盖：三格式导出落盘（CSV BOM+固定表头、HTML 转义、xlsx Summary/Details 两表与告警浅橙高亮）、任务不存在 404 / 未完成/失败/取消 409 / 非法 format 400 / connectivity 非 csv 400、下载 200+`Content-Disposition`+按扩展名 Content-Type / `../` 与 `a/b` 与空名 400 / 不存在 404 / 无 token 401、同秒重名追加 `_1/_2` 不覆盖、openpyxl 缺失 JSON 明确报错无 traceback、CLI `export`（含 `--out` 下载与 `--json`）；ruff All checks passed |
+| ruff（`ruff check .`，门禁 E9/F/B 已随上游合入） | ✅ All checks passed（`netinspect_service/api.py` 8 处 B904 已补 `from exc` / `from None`） |
 | systemd 真机部署 | ⏳ 待 Linux 环境验证（单元文件为示例模板） |
 | P1 能力（token 鉴权 + 报告导出 API） | ✅ 均已落地（其余 P1：流量/安全/探测/环路/known_hosts 📋） |
 

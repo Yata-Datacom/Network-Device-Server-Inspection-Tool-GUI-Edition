@@ -18,7 +18,8 @@ platform and what is installed:
 
 ``unprotect()`` never raises: tokens it cannot decrypt (e.g. a DPAPI token
 opened on Linux, or a keyfile that went missing) come back as ``""`` so the
-caller can treat the password as "needs re-entry".
+caller can treat the password as "needs re-entry"; ``protect()`` on Windows
+never silently downgrades to plaintext — a DPAPI failure raises ``RuntimeError``.
 """
 
 from __future__ import annotations
@@ -180,8 +181,13 @@ def _unprotect_file(token: str) -> str | None:
 
 def protect(text: str) -> str:
     text = "" if text is None else str(text)
-    token = _protect_dpapi(text)
-    if token:
+    if _dpapi_available():
+        token = _protect_dpapi(text)
+        if token is None:
+            # 宁可失败也不把 Windows 用户的密码静默降级成明文
+            raise RuntimeError(
+                "DPAPI 加密失败，已拒绝保存（不会降级为明文）。"
+                "请确认当前 Windows 用户配置文件完好后重试。")
         return token
     token = _protect_file(text)
     if token:

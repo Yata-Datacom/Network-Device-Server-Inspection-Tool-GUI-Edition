@@ -363,7 +363,7 @@ cd v5 && python -m PyInstaller --clean --noconfirm NetworkInspectionV5.spec
 - 装好后也可用命令入口启动：`net-inspect`
 - ⚠️ **依赖必须锁 `paramiko>=3.5,<4`**：老设备只支持 `ssh-rsa`，paramiko 4/5 已移除该实现
 - 环路告警的阈值/关键字改 `rules.yaml`（不用重打包）；检测逻辑在 `ring_rules.py`
-- CI：`.github/workflows/ci.yml`（Windows 跑 pytest、Linux 跑 ruff）；
+- CI：`.github/workflows/ci.yml`（Windows / Linux 各跑一遍 pytest，Linux 走 xvfb 无头；ruff 门禁 `E9/F/B`）；
   `.github/workflows/build.yml`（打 tag 或手动触发 → V3/V5 两个 exe artifact）
 - 版本号在 `pyproject.toml` 与 `net_inspect_gui.__version__` **两处**，必须保持一致
 

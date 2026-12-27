@@ -370,7 +370,7 @@ class RingAlertPanel(ttk.Frame):
                                 str(row[1] or ""), str(row[2] or "")))
                 wb.close()
             except Exception as e:
-                raise RuntimeError(f"读取 Excel 设备表失败：{e}（需 openpyxl）")
+                raise RuntimeError(f"读取 Excel 设备表失败：{e}（需 openpyxl）") from e
             return out
         with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:

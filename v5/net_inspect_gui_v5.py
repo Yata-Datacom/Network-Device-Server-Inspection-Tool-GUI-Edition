@@ -1230,7 +1230,27 @@ def generate_excel_report(results: list, filepath: str) -> str:
     return filepath
 
 
+# UI 字体：Windows 用雅黑；Linux/信创环境回退到系统里可用的中文字体
+_UI_FONT = "Microsoft YaHei UI"
+
+
+def detect_ui_font(root: tk.Tk) -> None:
+    """探测系统第一个可用的中文 UI 字体，写入模块级 _UI_FONT。"""
+    global _UI_FONT
+    try:
+        from tkinter import font as tkfont
+        families = set(tkfont.families(root))
+        for cand in ("Microsoft YaHei UI", "Noto Sans CJK SC", "Source Han Sans SC",
+                     "WenQuanYi Micro Hei", "AR PL UMing CN", "Droid Sans Fallback"):
+            if cand in families:
+                _UI_FONT = cand
+                return
+    except Exception:
+        pass
+
+
 def setup_app_style(root: tk.Tk) -> None:
+    detect_ui_font(root)
     """
     为整个应用套用「现代清爽蓝」ttk 主题（零第三方依赖，基于 tkinter 内置 clam）。
 
@@ -1261,9 +1281,9 @@ def setup_app_style(root: tk.Tk) -> None:
     HEADER = "#eef2f9"    # 表头背景 / table header bg
     ROW_SEL= "#dbeafe"    # 选中行 / selected row
     DANGER = "#dc2626"    # 危险红 / danger red
-    FONT   = ("Microsoft YaHei UI", 9)
-    FONT_B = ("Microsoft YaHei UI", 9, "bold")
-    FONT_H = ("Microsoft YaHei UI", 10, "bold")
+    FONT   = (_UI_FONT, 9)
+    FONT_B = (_UI_FONT, 9, "bold")
+    FONT_H = (_UI_FONT, 10, "bold")
 
     style = ttk.Style(root)
     try:
@@ -3759,7 +3779,7 @@ class TrafficTestPanel(ttk.Frame):
 
         self.rate_warn_var = tk.StringVar(value="")
         ttk.Label(param_frame, textvariable=self.rate_warn_var,
-                  foreground="#dc2626", font=("Microsoft YaHei UI", 8, "bold")).grid(
+                  foreground="#dc2626", font=(_UI_FONT, 8, "bold")).grid(
             row=3, column=0, columnspan=4, sticky=tk.W, pady=(4, 0), padx=5)
 
         # --- Control Buttons ---
@@ -6809,7 +6829,7 @@ class NetworkInspectGUI:
         关键逻辑与易错点：
         - 为什么必须逐行 insert：Text 控件的 tag 按“字符区间”生效，整块一次
           insert 后无法给其中不同行分别上色；拆行插入后每行单独打 tag 即可；
-        - 区块标题识别：正则 r"[\[【]([^\]】]*)[\]】]" 取每行第一个方括号里的
+        - 区块标题识别：正则 r"[\\[【]([^\\]】]*)[\\]】]" 取每行第一个方括号里的
           内容作为 title（转小写）来匹配关键字规则——输出里务必保留
           "--- [xxx] ---" 这类节标题，否则关键字判定会退化；
         - 关键字配色：Critical=红 critical、Major=橙 warning、Minor/Warning=黄
@@ -6824,13 +6844,13 @@ class NetworkInspectGUI:
         title = None
         crit = major = minor = dev_bad = 0
         # 攻击预扫描 / pre-scan attack patterns on log-like blocks
-        tm = re.search(r"[\[【]([^\]】]*)[\]】]", text)
+        tm = re.search(r"[\\[【]([^\\]】]*)[\\]】]", text)
         atk = (attack_scan(text) if _looks_like_log(text, tm.group(1) if tm else None)
                else {"line_hits": [], "agg_alerts": [], "counts": {}})
         atk_by_line = {h["line_idx"]: h for h in atk["line_hits"]}
         atk_high = atk_warn = 0
         for idx, line in enumerate(text.splitlines(keepends=True)):
-            m = re.search(r"[\[【]([^\]】]*)[\]】]", line.strip())
+            m = re.search(r"[\\[【]([^\\]】]*)[\\]】]", line.strip())
             if m:
                 title = m.group(1).lower()
             line_tag = None

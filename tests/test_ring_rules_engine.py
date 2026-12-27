@@ -649,7 +649,9 @@ def test_d12_no_round1_power_no_redundancy_alert():
 
 
 def test_d12_abnormal_states_list_override():
-    s1 = fd.engine_sample(power=[{"id": "PWR1", "status": "Normal"}])
+    # 自定义异常状态列表把 Abnormal 排除出判据 A；两轮状态相同故判据 B 也不触发。
+    # （注意：Normal→Abnormal 属于冗余丢失，判据 B 必须报，见 test_ring_rules_regressions）
+    s1 = fd.engine_sample(power=[{"id": "PWR1", "status": "Abnormal"}])
     s2 = fd.engine_sample(power=[{"id": "PWR1", "status": "Abnormal"}], ts=60)
     assert RR.rule_d12_power(s1, s2, rules={"power_abnormal_states": ["Weird"]}) == []
 

@@ -61,34 +61,44 @@
 
 - 版本升至 6.5.0；打包产物名 `Network Inspection Studio 6.5`。
 
-## [6.4.0] - 2026-12-27
+## [6.4.0] - 2026-12-20
 
 ### Added
 
-- **Linux 平台支持**：巡检引擎与 Studio 外壳在 Linux（实体机 / WSL2）下可用：
+- **Linux（信创环境）支持**：巡检引擎与 Studio 外壳在 Linux（实体机 / WSL2）下可用：
   - 网关探测：非 Windows 走 `ip -4 route show default`（原仅 PowerShell/Windows）；
   - `icmp_ping`：Linux 用 `-c/-W` + UTF-8 解析，不可达判定识别 `100% packet loss`
-    / `100% 丢包`（原仅 Windows `-n/-w` + GBK）；
-  - `_local_mac`：Linux 用 `uuid.getnode()`（原仅 `getmac`）；
-  - `_arp_lookup`：Linux 优先 `ip neigh show`（lladdr），缺失时退回 `arp -an`；
+    / `100% 丢包`；
+  - `_local_mac`：Linux 用 `uuid.getnode()`；`_arp_lookup`：Linux 优先
+    `ip neigh show`（lladdr），缺失时退回 `arp -an`；
   - 打开文件/目录：`os.startfile` → 跨平台 `_open_path`（startfile / open /
-    xdg-open），覆盖 v6 外壳、环路告警面板与独立分析器；
+    xdg-open / gio），覆盖 v6 外壳、环路告警面板与独立分析器；
   - 凭据保险箱：非 Windows 由「base64 明文」升级为 **Fernet 密钥文件加密**
-    （新增平台标记依赖 `cryptography`；密钥在
-    `~/.config/network_inspection_studio/vault.key`，0600 权限）；未安装
-    `cryptography` 时仍降级为明文并在 UI 明确标注。
-- **CI 新增 ubuntu-latest pytest 任务**：xvfb 无头 + python3-tk，在 Linux 上跑全量测试。
-- 新增 `tests/test_platform_compat.py`：ping / ARP / 网关的平台分支与凭据保险箱
-  Fernet 层级测试（Windows 与 Linux 均可运行）。
+    （依赖 `cryptography`；密钥 `~/.config/network_inspection_studio/vault.key`，
+    0600）；未安装 `cryptography` 时降级为明文并在 UI 标注；
+  - UI 字体自动探测：无微软雅黑时回退 Noto Sans CJK / 文泉驿等系统字体；
+  - profiles.json 在非 Windows 平台自动收紧为 0600 权限。
+- **CI 新增 ubuntu-latest pytest 任务**：xvfb 无头 + python3-tk 跑全量测试。
+- 测试：`tests/test_platform_compat.py`、`tests/test_linux_support.py`、
+  `tests/test_ring_rules_regressions.py`。
 
 ### Fixed
 
 - 修复潜在崩溃：`subprocess.CREATE_NO_WINDOW` 属性在 Linux 上不存在，网关探测
   函数在 Linux 被调用时会抛 `AttributeError`（现按平台条件取值）。
+- **D12 电源规则**：正常电源数归零（双电源全挂/状态字段丢失）时不再静默，
+  判据 B 兜底报告冗余丢失告警。
+- **D4 广播风暴分组**：`broadcast_group_tolerance_pct: 0` 不再被静默改回默认 20。
+- **凭据安全**：Windows 上 DPAPI 加密失败改为显式报错（`RuntimeError`），拒绝
+  静默降级为明文；保险箱令牌解不开时（损坏 / 跨设备迁移）UI 弹窗提示并置空
+  该档案口令，不再当空密码静默使用。
+- 两处单文件引擎 docstring 非法转义序列（SyntaxWarning）修复。
 
 ### Changed
 
-- `pyproject.toml` classifier 与 README 平台徽标更新为 Windows / Linux；版本升至
+- ruff 门禁从 E9/F 收紧到 E9/F/B（bugbear）；两个遗留单文件引擎暂列豁免清单。
+- 新增 `.gitattributes` 固化 LF 换行，避免 CRLF/LF 翻转产生整文件 diff。
+- pyproject classifier 与 README 平台徽标更新为 Windows / Linux；版本升至
   6.4.0，打包产物名 `Network Inspection Studio 6.4`。
 
 ## [6.3.0] - 2026-10-31
