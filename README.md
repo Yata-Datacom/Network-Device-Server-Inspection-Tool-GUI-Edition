@@ -41,6 +41,7 @@
 - [User guide (English)](docs/USER_GUIDE.md)
 - [使用指南（中文）](docs/USER_GUIDE.zh-CN.md)
 - [CHANGELOG](CHANGELOG.md)
+- [前后端接口契约](docs/INTERFACE_CONTRACT.md) — frontend/backend interface contract (for UI designers & integrators)
 
 ---
 

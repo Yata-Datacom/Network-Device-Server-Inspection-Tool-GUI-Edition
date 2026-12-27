@@ -40,6 +40,7 @@
 - [使用指南（中文）](docs/USER_GUIDE.zh-CN.md)
 - [User guide (English)](docs/USER_GUIDE.md)
 - [CHANGELOG](CHANGELOG.md)
+- [前后端接口契约](docs/INTERFACE_CONTRACT.md) — 前端设计/集成必读（数据模型、能力清单、任务语义、安全红线）
 
 ---
 
