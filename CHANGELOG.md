@@ -32,6 +32,17 @@
     访问日志、错误信息或任务事件（uvicorn 访问日志查询串脱敏 `token=***`）。
     测试补齐无/错/正确 token、SSE 401、CLI 带 token、0.0.0.0 拒绝启动、
     token 不泄漏断言；`docs/LINUX_SERVICE.md` §3/§4/§5.1/§5.4/§6 同步更新。
+  - **P1 报告导出 API 落地（netinspectd）**：新增 `POST /api/reports/export`
+    （请求 `{task_id, format}`；`inspect_single`/`inspect_batch` 支持
+    html/csv/xlsx，经 `engine.py` 适配层复用引擎 `generate_*_report` 零业务逻辑
+    复制；`connectivity` 仅 csv）、`GET /api/reports/{name}` 白名单校验
+    `[A-Za-z0-9._-]+` + `Content-Disposition: attachment` 下载；报告落
+    `reports/`（复用 `engine.report_dir`），命名严格按契约 §6，同秒重名追加
+    `_1/_2` 不覆盖；错误语义 404/409/400/500（`openpyxl` 缺失返回明确 JSON、无
+    traceback 且不残留半成品）；`netinspect-cli export --task ... --format ...
+    [--out ...]`；占位 Web 控制台任务导出按钮与报告下载链接（继续用 cookie
+    会话、不写 localStorage）；`docs/LINUX_SERVICE.md` §3/§4/§6/§7 同步更新，
+    `tests/test_service.py` 增补落盘格式/错误语义/下载校验/重名/缺依赖用例。
   - `packaging/netinspectd.service` systemd 单元示例。
   - pyproject：新增 `service` extra（fastapi/uvicorn/httpx，仅 Linux 部署需要）、
     入口点 `netinspectd` / `netinspect-cli`；CI 两平台安装 `.[dev,service]`。

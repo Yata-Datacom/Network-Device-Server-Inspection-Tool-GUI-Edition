@@ -26,6 +26,7 @@ token 只放进 Authorization 请求头，不进 URL/日志/错误输出）。
     netinspect-cli run baseline --devices devices.txt --save
     netinspect-cli tasks / task t0001-ab12cd / cancel t0001-ab12cd
     netinspect-cli reports
+    netinspect-cli export --task t0001-ab12cd --format html --out report.html
     netinspect-cli --local run connectivity --devices devices.txt
     NETINSPECT_TOKEN='<token>' netinspect-cli status
     netinspect-cli --token '<token>' status
@@ -63,6 +64,25 @@ def _http(method: str, url: str, body=None, timeout: float = 20.0,
             return e.code, {"error": str(e)}
     except OSError as e:
         return 0, {"error": f"无法连接 {url}：{e}"}
+
+
+def _http_bytes(url: str, token: str = "", timeout: float = 60.0):
+    """GET 二进制响应（报告下载）；返回 (status, bytes, error_text)。"""
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read(), ""
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read().decode("utf-8") or "{}")
+        except Exception:
+            body = {"error": str(e)}
+        return e.code, b"", str(body.get("detail") or body.get("error") or e)
+    except OSError as e:
+        return 0, b"", f"无法连接 {url}：{e}"
 
 
 def _sse_follow(url: str, as_json: bool, token: str = "") -> None:
@@ -281,11 +301,59 @@ def _cmd_cancel(args, url: str, task_id: str) -> int:
     return 0 if code == 200 else 1
 
 
+def _cmd_export(args, url: str) -> int:
+    code, body = _http("POST", f"{url}/api/reports/export",
+                       body={"task_id": args.task, "format": args.fmt},
+                       token=args.token)
+    if code != 200:
+        if args.json:
+            print(json.dumps(body, ensure_ascii=False))
+        else:
+            print(f"导出失败 HTTP {code}: {body.get('detail') or body.get('error', '')}",
+                  file=sys.stderr)
+        return 1
+    saved = ""
+    if args.out:
+        name = str(body.get("name", ""))
+        dest = args.out
+        if os.path.isdir(dest):
+            dest = os.path.join(dest, name)
+        else:
+            dest = os.path.abspath(dest)
+        parent = os.path.dirname(dest)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        dcode, data, err = _http_bytes(
+            f"{url}/api/reports/{quote(name)}", token=args.token)
+        if dcode != 200:
+            if args.json:
+                print(json.dumps(body, ensure_ascii=False))
+            print(f"下载失败 HTTP {dcode}: {err}", file=sys.stderr)
+            return 1
+        with open(dest, "wb") as fh:
+            fh.write(data)
+        saved = dest
+    if args.json:
+        out = dict(body)
+        if saved:
+            out["saved"] = saved
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        line = (f"已导出 {body.get('name')} · {body.get('format')} · "
+                f"{body.get('size')} 字节")
+        if saved:
+            line += f" · 已下载到 {saved}"
+        print(line)
+    return 0
+
+
 # ── 解析器 ────────────────────────────────────────────────────────────────
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="netinspect-cli",
-                                description="Network Inspection Studio 命令行客户端")
+                                description="Network Inspection Studio 命令行客户端",
+                                epilog="示例：netinspect-cli export --task t0001-ab12cd "
+                                       "--format html --out report.html")
     p.add_argument("--url", default=DEFAULT_URL, help=f"守护进程地址（默认 {DEFAULT_URL}）")
     p.add_argument("--token", default=None,
                    help="访问令牌（优先级：环境变量 NETINSPECT_TOKEN > --token）")
@@ -299,6 +367,14 @@ def build_parser() -> argparse.ArgumentParser:
     tp.add_argument("--vendor", default="", help="按厂商过滤（huawei/h3c/cisco/ruijie/linux）")
     sub.add_parser("reports", help="最近报告列表")
     sub.add_parser("tasks", help="任务列表")
+    ex = sub.add_parser("export", help="从已完成任务导出报告（html/csv/xlsx），"
+                                       "可选下载到本地")
+    ex.add_argument("--task", required=True, help="任务 ID（须已成功完成）")
+    ex.add_argument("--format", dest="fmt", required=True,
+                    choices=["html", "csv", "xlsx"],
+                    help="导出格式：inspect 支持 html/csv/xlsx；connectivity 仅 csv")
+    ex.add_argument("--out", default="",
+                    help="可选：同时下载保存到本地文件路径或已存在目录")
 
     pr = sub.add_parser("profiles", help="连接档案")
     pr.add_argument("action", choices=["list", "save", "delete"])
@@ -345,6 +421,8 @@ def main(argv=None) -> int:
         return _cmd_simple(args, url, path)
     if args.cmd == "reports":
         return _cmd_simple(args, url, "/api/reports")
+    if args.cmd == "export":
+        return _cmd_export(args, url)
     if args.cmd == "tasks":
         return _cmd_tasks(args, url)
     if args.cmd == "task":

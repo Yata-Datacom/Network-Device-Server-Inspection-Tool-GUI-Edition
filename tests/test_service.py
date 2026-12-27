@@ -15,16 +15,23 @@ test_service.py —— Linux 服务化骨架测试（netinspect_service）
 """
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
+import re
+import sys
 import threading
 import time
+import types
 
 import pytest
 
 from netinspect_service.cli import build_parser
-from netinspect_service.tasks import (TaskManager, _redact, build_manager,
-                                      op_profile_save, op_profiles_list,
+from netinspect_service.tasks import (ReportExportError, TaskManager,
+                                      TaskState, _redact, build_manager,
+                                      op_export_report, op_profile_save,
+                                      op_profiles_list, op_report_file,
                                       resolve_devices)
 
 try:
@@ -108,6 +115,23 @@ class FakeEngine:
     def load_templates(self):
         return {"templates": {"硬件健康": {"desc": "d", "commands": {"huawei": {"t": "c"}}}}}
 
+    # 报告生成接缝：委托真实引擎函数，测试能检查真实产物
+    def _report_base(self):
+        v5_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "v5")
+        if v5_dir not in sys.path:
+            sys.path.append(v5_dir)
+        import net_inspect_gui_v5 as base
+        return base
+
+    def generate_html_report(self, results, filepath):
+        return self._report_base().generate_html_report(results, filepath)
+
+    def generate_csv_report(self, results, filepath):
+        return self._report_base().generate_csv_report(results, filepath)
+
+    def generate_excel_report(self, results, filepath):
+        return self._report_base().generate_excel_report(results, filepath)
+
     # 文件接缝（全部指向 tmp）
     @property
     def profiles_file(self):
@@ -151,6 +175,23 @@ def _wait_task(mgr, task_id, timeout=10.0):
             return task
         time.sleep(0.05)
     raise AssertionError(f"任务 {task_id} 超时未完成")
+
+
+_ANOMALY = {"metric": "CPU Usage", "value": 95.0, "threshold": 80,
+            "unit": "%", "desc": "CPU 过高", "severity": "critical",
+            "source": "Version"}
+
+
+def _inspect_task_state(kind="inspect_single", state="ok", alerts=None,
+                        output="<script>alert(1)</script> & >"):
+    task = TaskState(id="t-inspect", kind=kind, params={})
+    task.state = state
+    task.result = {"results": [{
+        "host": "192.0.2.1", "devtype": "huawei", "status": "OK",
+        "cmds_output": [{"title": "Version", "output": output}],
+        "alerts": list(alerts or []),
+    }]}
+    return task
 
 
 # ── 1. 纯函数 ─────────────────────────────────────────────────────────────
@@ -491,6 +532,16 @@ def _api_client(tmp_path, token=_TEST_TOKEN, auth=True, **engine_kw):
     return client, eng
 
 
+def _api_client_with_manager(tmp_path, token=_TEST_TOKEN, auth=True, **engine_kw):
+    from netinspect_service.api import create_app
+    eng = FakeEngine(tmp_path, **engine_kw)
+    mgr = build_manager(eng)
+    client = TestClient(create_app(manager=mgr, engine=eng, token=token))
+    if auth:
+        client.headers["Authorization"] = f"Bearer {token}"
+    return client, eng, mgr
+
+
 @requires_fastapi
 def test_api_health_and_gateways(tmp_path):
     client, _ = _api_client(tmp_path)
@@ -684,3 +735,479 @@ def test_daemon_autogen_token_stdout_once_and_file_0600(tmp_path, monkeypatch, c
     assert log_cfg
     assert any("token_redact" in h.get("filters", [])
                for h in log_cfg["handlers"].values())
+
+
+# ── 8. 报告导出 / 下载（P1 报告导出 API） ────────────────────────────────
+
+def test_report_export_inspection_formats_and_files(tmp_path):
+    eng = FakeEngine(tmp_path, anomalies=[_ANOMALY],
+                     output="<script>alert(1)</script> & >")
+    mgr = build_manager(eng)
+    task = mgr.start("inspect_single", {"devices": {"path": "x.txt"},
+                                         "commands": {"Version": "display version"}})
+    done = _wait_task(mgr, task.id)
+    assert done.state == "ok"
+    for fmt in ("html", "csv", "xlsx"):
+        res = op_export_report(eng, done, fmt)
+        assert re.fullmatch(rf"report_\d{{8}}_\d{{6}}\.{fmt}", res["name"])
+        assert res["format"] == fmt
+        path = os.path.join(eng.report_dir, res["name"])
+        assert os.path.isfile(path)
+        assert res["size"] == os.path.getsize(path) > 0
+        assert res["task_id"] == done.id
+        assert res["download"] == f"/api/reports/{res['name']}"
+        if fmt == "html":
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+            assert "<script>alert(1)</script>" not in text
+            assert "&lt;script&gt;alert(1)&lt;/script&gt;" in text
+            assert "&amp;" in text and "&gt;" in text
+            assert "Summary" in text and "Detailed Results" in text
+            assert "CPU Usage" in text
+        elif fmt == "csv":
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            assert raw.startswith(b"\xef\xbb\xbf")
+            rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
+            assert rows[0] == ["Device", "Type", "Status", "Anomalies",
+                               "Command", "Output"]
+            assert rows[1][0] == "192.0.2.1" and rows[1][4] == "Version"
+            assert "CPU Usage=95.0%" in rows[1][3]
+            assert rows[1][5] == "<script>alert(1)</script> & >"
+        else:
+            openpyxl = pytest.importorskip("openpyxl")
+            wb = openpyxl.load_workbook(path)
+            assert wb.sheetnames == ["Summary", "Details"]
+            ws = wb["Summary"]
+            assert [c.value for c in ws[1]] == ["Device", "Type", "Status", "Anomalies"]
+            assert ws["A2"].value == "192.0.2.1"
+            assert "CPU Usage=95.0%" in ws["D2"].value
+            fill = ws["A2"].fill
+            assert fill.fill_type == "solid"
+            assert str(fill.start_color.rgb).upper().endswith("FFF3E0")
+            ws2 = wb["Details"]
+            assert [c.value for c in ws2[1]] == ["Device", "Command", "Output"]
+            assert ws2["A2"].value == "192.0.2.1"
+            assert ws2["B2"].value == "Version"
+
+
+def test_report_export_core_errors(tmp_path):
+    eng = FakeEngine(tmp_path)
+    ok = _inspect_task_state()
+    with pytest.raises(ReportExportError) as ei:
+        op_export_report(eng, ok, "pdf")
+    assert ei.value.status_code == 400 and ei.value.error == "invalid_format"
+    for state in ("pending", "running", "failed", "cancelled"):
+        task = _inspect_task_state(state=state)
+        with pytest.raises(ReportExportError) as ei:
+            op_export_report(eng, task, "html")
+        assert ei.value.status_code == 409 and ei.value.error == "task_not_ready"
+    conn = TaskState(id="t-conn", kind="connectivity", params={})
+    conn.state = "ok"
+    conn.result = {"rows": [{"host": "192.0.2.1", "type": "huawei", "ping": "1ms",
+                             "tcp": "通", "ssh": "成功", "ms": "1.2s",
+                             "result": "通过", "detail": ""}]}
+    for fmt in ("html", "xlsx"):
+        with pytest.raises(ReportExportError) as ei:
+            op_export_report(eng, conn, fmt)
+        assert ei.value.status_code == 400 and ei.value.error == "unsupported_format"
+    backup = TaskState(id="t-bak", kind="backup", params={})
+    backup.state = "ok"
+    backup.result = {"saved": 0, "skipped": 0}
+    with pytest.raises(ReportExportError) as ei:
+        op_export_report(eng, backup, "html")
+    assert ei.value.status_code == 400 and ei.value.error == "unsupported_task_kind"
+
+
+def test_report_export_connectivity_csv_only(tmp_path):
+    eng = FakeEngine(tmp_path)
+    mgr = build_manager(eng)
+    task = mgr.start("connectivity", {"devices": {"path": "x.txt"}})
+    done = _wait_task(mgr, task.id)
+    res = op_export_report(eng, done, "csv")
+    assert re.fullmatch(r"connectivity_\d{8}_\d{6}\.csv", res["name"])
+    with open(os.path.join(eng.report_dir, res["name"]), "rb") as fh:
+        raw = fh.read()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
+    assert rows[0] == ["host", "type", "ping", "tcp22", "ssh", "elapsed",
+                       "result", "detail"]
+    assert rows[1][0] == "192.0.2.1" and rows[1][6] == "通过"
+
+
+def test_report_file_validation_core(tmp_path):
+    eng = FakeEngine(tmp_path)
+    os.makedirs(eng.report_dir, exist_ok=True)
+    good = os.path.join(eng.report_dir, "report_20261227_120000.csv")
+    with open(good, "wb") as fh:
+        fh.write(b"hello")
+    assert op_report_file(eng, "report_20261227_120000.csv") == good
+    for bad in ("", "a/b", "a\\b", "../secret", "a..b", "..", "foo bar", "x?y"):
+        with pytest.raises(ReportExportError) as ei:
+            op_report_file(eng, bad)
+        assert ei.value.status_code == 400 and ei.value.error == "invalid_report_name"
+    with pytest.raises(ReportExportError) as ei:
+        op_report_file(eng, "missing.html")
+    assert ei.value.status_code == 404 and ei.value.error == "report_not_found"
+
+
+def test_report_export_same_second_appends_suffix_without_overwrite(tmp_path, monkeypatch):
+    from netinspect_service import tasks as tasks_mod
+    monkeypatch.setattr(tasks_mod, "time",
+                        types.SimpleNamespace(strftime=lambda fmt: "20261227_120000"))
+    eng = FakeEngine(tmp_path)
+    task = _inspect_task_state()
+    first = op_export_report(eng, task, "html")
+    assert first["name"] == "report_20261227_120000.html"
+    first_path = os.path.join(eng.report_dir, first["name"])
+    with open(first_path, "a", encoding="utf-8") as fh:
+        fh.write("<!-- sentinel -->")
+    second = op_export_report(eng, task, "html")
+    assert second["name"] == "report_20261227_120000_1.html"
+    assert os.path.isfile(first_path)
+    with open(first_path, encoding="utf-8") as fh:
+        assert "<!-- sentinel -->" in fh.read()
+    third = op_export_report(eng, task, "html")
+    assert third["name"] == "report_20261227_120000_2.html"
+
+
+def test_report_export_xlsx_missing_openpyxl_degrades(tmp_path, monkeypatch):
+    eng = FakeEngine(tmp_path)
+    task = _inspect_task_state()
+    monkeypatch.setitem(sys.modules, "openpyxl", None)
+    with pytest.raises(ReportExportError) as ei:
+        op_export_report(eng, task, "xlsx")
+    assert ei.value.status_code == 500
+    assert ei.value.error == "missing_dependency"
+    assert "openpyxl" in ei.value.detail
+    assert not any(n.endswith(".xlsx") for n in os.listdir(eng.report_dir))
+
+
+def test_cli_parser_export():
+    args = build_parser().parse_args(
+        ["export", "--task", "t0001-ab12cd", "--format", "html", "--out", "r.html"])
+    assert args.cmd == "export" and args.task == "t0001-ab12cd"
+    assert args.fmt == "html" and args.out == "r.html"
+
+
+def test_cli_export_calls_endpoint_and_downloads(monkeypatch, capsys, tmp_path):
+    import http.server
+    import threading
+    from netinspect_service import cli
+
+    state = {"expected": "cli-secret-token", "posts": [], "gets": []}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _authorized(self):
+            ok = self.headers.get("Authorization") == f"Bearer {state['expected']}"
+            if not ok:
+                self._send_json(401, {"error": "unauthorized",
+                                      "detail": "缺少或无效的访问令牌"})
+            return ok
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+            if not self._authorized():
+                return
+            body = json.loads(raw)
+            state["posts"].append(body)
+            if self.path == "/api/reports/export":
+                if body.get("task_id") != "t-ok":
+                    self._send_json(409, {"error": "task_not_ready",
+                                          "detail": "任务尚未成功完成"})
+                    return
+                fmt = body.get("format", "html")
+                self._send_json(200, {"name": f"report_20261227_120000.{fmt}",
+                                      "format": fmt, "size": 12,
+                                      "task_id": "t-ok",
+                                      "download": f"/api/reports/report_20261227_120000.{fmt}"})
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_GET(self):
+            if not self._authorized():
+                return
+            state["gets"].append(self.path)
+            if self.path.startswith("/api/reports/report_20261227_120000."):
+                body = b"report-bytes"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self._send_json(404, {"error": "report_not_found"})
+
+        def _send_json(self, code, obj):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+        monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+        monkeypatch.delenv("NETINSPECT_TOKEN", raising=False)
+        out_file = tmp_path / "local.html"
+        rc = cli.main(["--url", url, "--token", "cli-secret-token", "export",
+                       "--task", "t-ok", "--format", "html",
+                       "--out", str(out_file)])
+        out = capsys.readouterr()
+        assert rc == 0
+        assert out_file.read_bytes() == b"report-bytes"
+        assert "report_20261227_120000.html" in out.out
+        assert "cli-secret-token" not in out.out + out.err
+        assert state["posts"][-1] == {"task_id": "t-ok", "format": "html"}
+        assert state["gets"][-1] == "/api/reports/report_20261227_120000.html"
+
+        out_dir = tmp_path / "downloads"
+        out_dir.mkdir()
+        rc = cli.main(["--url", url, "--token", "cli-secret-token", "--json",
+                       "export", "--task", "t-ok", "--format", "csv",
+                       "--out", str(out_dir)])
+        out = capsys.readouterr()
+        assert rc == 0
+        payload = json.loads(out.out)
+        assert payload["name"] == "report_20261227_120000.csv"
+        assert payload["saved"] == str(out_dir / "report_20261227_120000.csv")
+        assert (out_dir / "report_20261227_120000.csv").read_bytes() == b"report-bytes"
+        assert "cli-secret-token" not in out.out + out.err
+
+        rc = cli.main(["--url", url, "--token", "cli-secret-token", "--json",
+                       "export", "--task", "bad", "--format", "html"])
+        out = capsys.readouterr()
+        assert rc == 1
+        assert json.loads(out.out)["error"] == "task_not_ready"
+        rc = cli.main(["--url", url, "--token", "cli-secret-token",
+                       "export", "--task", "bad", "--format", "html"])
+        out = capsys.readouterr()
+        assert rc == 1 and "409" in out.err
+        assert "cli-secret-token" not in out.out + out.err
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+@requires_fastapi
+def test_api_export_inspection_formats_and_download(tmp_path):
+    client, eng, mgr = _api_client_with_manager(
+        tmp_path, anomalies=[_ANOMALY],
+        output="<script>alert(1)</script> & >")
+    r = client.post("/api/tasks", json={
+        "kind": "inspect_single",
+        "params": {"devices": [{"host": "192.0.2.1", "devtype": "huawei",
+                                "user": "admin", "password": "p"}]}})
+    assert r.status_code == 200
+    task_id = r.json()["task_id"]
+    for _ in range(100):
+        st = client.get(f"/api/tasks/{task_id}").json()
+        if st["ended_at"] is not None:
+            break
+        time.sleep(0.05)
+    assert st["state"] == "ok"
+    media = {".html": "text/html", ".csv": "text/csv"}
+    for fmt in ("html", "csv", "xlsx"):
+        r = client.post("/api/reports/export",
+                        json={"task_id": task_id, "format": fmt})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["name"].startswith("report_") and body["name"].endswith("." + fmt)
+        assert body["format"] == fmt and body["size"] > 0
+        path = os.path.join(eng.report_dir, body["name"])
+        assert os.path.isfile(path)
+        with open(path, "rb") as fh:
+            expected = fh.read()
+        d = client.get(f"/api/reports/{body['name']}")
+        assert d.status_code == 200
+        assert d.headers["content-disposition"] == (
+            f'attachment; filename="{body["name"]}"')
+        if fmt in ("html", "csv"):
+            assert d.headers["content-type"].startswith(media["." + fmt])
+        else:
+            assert d.headers["content-type"].startswith(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        assert d.content == expected
+    listed = client.get("/api/reports").json()["reports"]
+    assert any(x["name"].startswith("report_") for x in listed)
+
+
+@requires_fastapi
+def test_api_export_error_statuses(tmp_path):
+    client, eng, mgr = _api_client_with_manager(tmp_path)
+    r = client.post("/api/tasks", json={
+        "kind": "inspect_single",
+        "params": {"devices": [{"host": "192.0.2.1", "devtype": "huawei"}]}})
+    task_id = r.json()["task_id"]
+    for _ in range(100):
+        if client.get(f"/api/tasks/{task_id}").json()["ended_at"] is not None:
+            break
+        time.sleep(0.05)
+    r = client.post("/api/reports/export",
+                    json={"task_id": "no-such-task", "format": "html"})
+    assert r.status_code == 404
+    assert r.json()["error"] == "task_not_found" and "detail" in r.json()
+    r = client.post("/api/reports/export",
+                    json={"task_id": task_id, "format": "pdf"})
+    assert r.status_code == 400
+    assert r.json()["error"] == "invalid_format" and "detail" in r.json()
+
+    # 未完成 → 409
+    gate = threading.Event()
+    started = threading.Event()
+
+    def slow(task, params, emit):
+        started.set()
+        gate.wait(3)
+        return {}
+
+    mgr.register("slow_test", slow)
+    slow_task = mgr.start("slow_test")
+    assert started.wait(2)
+    r = client.post("/api/reports/export",
+                    json={"task_id": slow_task.id, "format": "html"})
+    assert r.status_code == 409
+    assert r.json()["error"] == "task_not_ready"
+    gate.set()
+    _wait_task(mgr, slow_task.id)
+
+    # 失败 → 409
+    def fail_runner(task, params, emit):
+        raise RuntimeError("boom")
+
+    mgr.register("fail_test", fail_runner)
+    failed = _wait_task(mgr, mgr.start("fail_test").id)
+    assert failed.state == "failed"
+    r = client.post("/api/reports/export",
+                    json={"task_id": failed.id, "format": "html"})
+    assert r.status_code == 409
+    assert r.json()["error"] == "task_not_ready"
+
+    # 已取消 → 409
+    def cancel_runner(task, params, emit):
+        while not task.stop_event.is_set():
+            time.sleep(0.01)
+        return {"cancelled": True}
+
+    mgr.register("cancel_test", cancel_runner)
+    cancel_task = mgr.start("cancel_test")
+    time.sleep(0.05)
+    mgr.cancel(cancel_task.id)
+    cancelled = _wait_task(mgr, cancel_task.id)
+    assert cancelled.state == "cancelled"
+    r = client.post("/api/reports/export",
+                    json={"task_id": cancelled.id, "format": "html"})
+    assert r.status_code == 409
+    assert r.json()["error"] == "task_not_ready"
+
+    # connectivity 非 csv → 400
+    r = client.post("/api/tasks", json={
+        "kind": "connectivity", "params": {"devices": {"path": "x.txt"}}})
+    conn_id = r.json()["task_id"]
+    for _ in range(100):
+        if client.get(f"/api/tasks/{conn_id}").json()["ended_at"] is not None:
+            break
+        time.sleep(0.05)
+    for fmt in ("html", "xlsx"):
+        r = client.post("/api/reports/export",
+                        json={"task_id": conn_id, "format": fmt})
+        assert r.status_code == 400
+        assert r.json()["error"] == "unsupported_format" and "detail" in r.json()
+
+
+@requires_fastapi
+def test_api_export_connectivity_csv(tmp_path):
+    client, eng, mgr = _api_client_with_manager(tmp_path)
+    r = client.post("/api/tasks", json={
+        "kind": "connectivity", "params": {"devices": {"path": "x.txt"}}})
+    task_id = r.json()["task_id"]
+    for _ in range(100):
+        if client.get(f"/api/tasks/{task_id}").json()["ended_at"] is not None:
+            break
+        time.sleep(0.05)
+    r = client.post("/api/reports/export",
+                    json={"task_id": task_id, "format": "csv"})
+    assert r.status_code == 200
+    body = r.json()
+    assert re.fullmatch(r"connectivity_\d{8}_\d{6}\.csv", body["name"])
+    with open(os.path.join(eng.report_dir, body["name"]), "rb") as fh:
+        raw = fh.read()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    assert b"host,type,ping,tcp22,ssh,elapsed,result,detail" in raw
+
+
+@requires_fastapi
+def test_api_download_validation_and_auth(tmp_path):
+    token = "dl-secret-token"
+    client, eng = _api_client(tmp_path, token=token, auth=False)
+    os.makedirs(eng.report_dir, exist_ok=True)
+    files = {
+        "report_1.html": (b"<html>ok</html>", "text/html"),
+        "connectivity_1.csv": (b"a,b\n1,2\n", "text/csv"),
+        "report_1.xlsx": (b"PK\x03\x04", "application/vnd.openxmlformats-"
+                                           "officedocument.spreadsheetml.sheet"),
+    }
+    for name, (content, _) in files.items():
+        with open(os.path.join(eng.report_dir, name), "wb") as fh:
+            fh.write(content)
+    # 未带 token → 401（下载与导出端点都受鉴权保护）
+    for name in files:
+        r = client.get(f"/api/reports/{name}")
+        assert r.status_code == 401
+        assert r.json()["error"] == "unauthorized"
+    r = client.post("/api/reports/export",
+                    json={"task_id": "x", "format": "html"})
+    assert r.status_code == 401
+    h = {"Authorization": f"Bearer {token}"}
+    # 正常下载：Content-Disposition + 扩展名 Content-Type
+    for name, (content, ctype) in files.items():
+        r = client.get(f"/api/reports/{name}", headers=h)
+        assert r.status_code == 200
+        assert r.content == content
+        assert r.headers["content-disposition"] == (
+            f'attachment; filename="{name}"')
+        assert r.headers["content-type"].startswith(ctype)
+    # 非法名（含 .. / \ 空名）→ 400
+    for path in ("/api/reports/", "/api/reports/a/b",
+                 "/api/reports/..%2Fsecret", "/api/reports/%2e%2e%2fsecret",
+                 "/api/reports/a%5Cb"):
+        r = client.get(path, headers=h)
+        assert r.status_code == 400, (path, r.status_code, r.text)
+        assert r.json()["error"] == "invalid_report_name"
+    # 合法名但不存在 → 404
+    r = client.get("/api/reports/report_missing.html", headers=h)
+    assert r.status_code == 404
+    assert r.json()["error"] == "report_not_found" and "detail" in r.json()
+
+
+@requires_fastapi
+def test_api_export_openpyxl_missing_returns_json_not_traceback(tmp_path, monkeypatch):
+    client, eng, mgr = _api_client_with_manager(tmp_path)
+    r = client.post("/api/tasks", json={
+        "kind": "inspect_single",
+        "params": {"devices": [{"host": "192.0.2.1", "devtype": "huawei"}]}})
+    task_id = r.json()["task_id"]
+    for _ in range(100):
+        if client.get(f"/api/tasks/{task_id}").json()["ended_at"] is not None:
+            break
+        time.sleep(0.05)
+    monkeypatch.setitem(sys.modules, "openpyxl", None)
+    r = client.post("/api/reports/export",
+                    json={"task_id": task_id, "format": "xlsx"})
+    assert r.status_code == 500
+    assert r.headers["content-type"].startswith("application/json")
+    body = r.json()
+    assert body["error"] == "missing_dependency"
+    assert "openpyxl" in body["detail"]
+    assert "Traceback" not in r.text
+    assert not any(n.endswith(".xlsx") for n in os.listdir(eng.report_dir))

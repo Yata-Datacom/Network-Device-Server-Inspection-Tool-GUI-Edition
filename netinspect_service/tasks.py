@@ -13,8 +13,10 @@
 """
 from __future__ import annotations
 
+import csv
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -566,7 +568,162 @@ def op_reports(engine) -> List[dict]:
         if os.path.isfile(p):
             st = os.stat(p)
             out.append({"name": name, "bytes": st.st_size,
+                        "size": st.st_size,
                         "mtime": st.st_mtime,
                         "mtime_str": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))})
     out.sort(key=lambda r: r["mtime"], reverse=True)
     return out[:100]
+
+
+# ── 报告导出 / 下载（P1；契约 §3 #14/#15/#6、§6、§7） ─────────────────────
+
+REPORT_FORMATS = ("html", "csv", "xlsx")
+REPORT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_REPORT_LOCK = threading.Lock()
+_CONNECTIVITY_CSV_HEADER = ["host", "type", "ping", "tcp22", "ssh", "elapsed",
+                            "result", "detail"]
+
+
+class ReportExportError(Exception):
+    """报告导出/下载的业务错误（携带 HTTP 语义，供 API 层映射为 JSON 错误体）。"""
+
+    def __init__(self, status_code: int, error: str, detail: str):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.error = error
+        self.detail = detail
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _unique_report_path(report_dir: str, stem: str, ext: str) -> str:
+    """返回 report_dir 下尚未占用的路径：stem.ext；同秒重名追加 _1、_2…（不覆盖）。"""
+    candidate = os.path.join(report_dir, f"{stem}{ext}")
+    idx = 1
+    while os.path.exists(candidate):
+        candidate = os.path.join(report_dir, f"{stem}_{idx}{ext}")
+        idx += 1
+    return candidate
+
+
+def _inspection_tuples(task: TaskState) -> List[tuple]:
+    """任务结果 InspectionResult[] → 引擎 generate_*_report 期望的五元组列表。"""
+    result = task.result
+    rows = result.get("results") if isinstance(result, dict) else None
+    if not isinstance(rows, list):
+        raise ReportExportError(409, "task_result_unavailable",
+                                "任务结果中没有可导出的巡检结果")
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        cmds = []
+        for item in row.get("cmds_output") or []:
+            if isinstance(item, dict):
+                cmds.append((str(item.get("title", "")), str(item.get("output", ""))))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                cmds.append((str(item[0]), str(item[1])))
+        alerts = [a for a in (row.get("alerts") or []) if isinstance(a, dict)]
+        out.append((row.get("host", ""), row.get("devtype", ""),
+                    row.get("status", ""), cmds, alerts))
+    return out
+
+
+def _connectivity_rows(task: TaskState) -> List[dict]:
+    result = task.result
+    rows = result.get("rows") if isinstance(result, dict) else None
+    if not isinstance(rows, list):
+        raise ReportExportError(409, "task_result_unavailable",
+                                "任务结果中没有可导出的连通性结果")
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def _write_connectivity_csv(rows: List[dict], path: str) -> None:
+    """连通性 CSV：utf-8-sig（BOM）+ 与 GUI export_connectivity 相同的 8 列表头。"""
+    with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(_CONNECTIVITY_CSV_HEADER)
+        for r in rows:
+            writer.writerow([r.get("host", ""), r.get("type", ""),
+                             r.get("ping", ""), r.get("tcp", ""),
+                             r.get("ssh", ""), r.get("ms", ""),
+                             r.get("result", ""), r.get("detail", "")])
+
+
+def op_export_report(engine, task: TaskState, fmt: str) -> dict:
+    """从已完成任务结果导出报告到 engine.report_dir，返回对外 JSON 字段。"""
+    fmt = str(fmt or "").strip().lower()
+    if fmt not in REPORT_FORMATS:
+        raise ReportExportError(400, "invalid_format",
+                                "format 必须是 html / csv / xlsx 之一")
+    if task.state != "ok":
+        raise ReportExportError(409, "task_not_ready",
+                                f"任务尚未成功完成（当前状态：{task.state}）")
+    kind = task.kind
+    if kind in ("inspect_single", "inspect_batch"):
+        results = _inspection_tuples(task)
+        report_dir = engine.report_dir
+        os.makedirs(report_dir, exist_ok=True)
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        with _REPORT_LOCK:
+            path = _unique_report_path(report_dir, f"report_{ts}", f".{fmt}")
+            try:
+                if fmt == "html":
+                    engine.generate_html_report(results, path)
+                elif fmt == "csv":
+                    engine.generate_csv_report(results, path)
+                else:
+                    engine.generate_excel_report(results, path)
+            except ImportError as exc:
+                _remove_quietly(path)
+                raise ReportExportError(
+                    500, "missing_dependency",
+                    "缺少可选依赖 openpyxl，无法导出 xlsx（pip install openpyxl）："
+                    f"{exc}") from exc
+            except ReportExportError:
+                _remove_quietly(path)
+                raise
+            except Exception as exc:
+                _remove_quietly(path)
+                raise ReportExportError(500, "export_failed",
+                                        f"生成报告失败：{exc}") from exc
+    elif kind == "connectivity":
+        if fmt != "csv":
+            raise ReportExportError(400, "unsupported_format",
+                                    "connectivity 任务仅支持 csv 导出（契约 §3 #6）")
+        rows = _connectivity_rows(task)
+        report_dir = engine.report_dir
+        os.makedirs(report_dir, exist_ok=True)
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        with _REPORT_LOCK:
+            path = _unique_report_path(report_dir, f"connectivity_{ts}", ".csv")
+            try:
+                _write_connectivity_csv(rows, path)
+            except Exception as exc:
+                _remove_quietly(path)
+                raise ReportExportError(500, "export_failed",
+                                        f"生成报告失败：{exc}") from exc
+    else:
+        raise ReportExportError(400, "unsupported_task_kind",
+                                f"任务类型 {kind} 不支持报告导出")
+    name = os.path.basename(path)
+    return {"name": name, "format": fmt, "size": os.path.getsize(path),
+            "task_id": task.id, "download": f"/api/reports/{name}"}
+
+
+def op_report_file(engine, name: str) -> str:
+    """校验报告名白名单（[A-Za-z0-9._-]+，禁 / \\ .. 空名）并返回实际文件路径。"""
+    if not isinstance(name, str) or not name or ".." in name \
+            or "/" in name or "\\" in name or not REPORT_NAME_RE.fullmatch(name):
+        raise ReportExportError(
+            400, "invalid_report_name",
+            "报告名只允许 [A-Za-z0-9._-]+，且不得包含 / \\ 或 ..")
+    path = os.path.join(engine.report_dir, name)
+    if not os.path.isfile(path):
+        raise ReportExportError(404, "report_not_found", f"报告不存在: {name}")
+    return path

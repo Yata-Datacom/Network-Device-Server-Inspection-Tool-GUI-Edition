@@ -129,6 +129,18 @@ class HeadlessEngine:
         import netinspect_tests as nt
         return nt.config_hash(text)
 
+    # ── 报告生成（100% 复用引擎模块的 generate_*_report，零复制） ──────
+    # base 为 v5/net_inspect_gui_v5.py；其 generate_html_report /
+    # generate_csv_report / generate_excel_report 与根 net_inspect_gui.py 同源一致。
+    def generate_html_report(self, results, filepath: str) -> str:
+        return self.base.generate_html_report(results, filepath)
+
+    def generate_csv_report(self, results, filepath: str) -> str:
+        return self.base.generate_csv_report(results, filepath)
+
+    def generate_excel_report(self, results, filepath: str) -> str:
+        return self.base.generate_excel_report(results, filepath)
+
     # ── 数据文件位置（与引擎单一事实来源一致） ────────────────────────
     @property
     def profiles_file(self) -> str:

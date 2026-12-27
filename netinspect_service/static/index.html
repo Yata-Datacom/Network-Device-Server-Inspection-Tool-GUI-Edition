@@ -82,6 +82,13 @@
       <thead><tr><th>IP/主机</th><th>类型</th><th>Ping</th><th>TCP 22</th><th>SSH</th><th>耗时</th><th>结果</th><th>证据/错误</th></tr></thead>
       <tbody></tbody>
     </table>
+    <div class="row" id="exportRow" style="margin-top:10px; display:none">
+      <span class="muted">导出当前任务报告：</span>
+      <button class="export-btn" data-fmt="html">HTML</button>
+      <button class="export-btn" data-fmt="csv">CSV</button>
+      <button class="export-btn" data-fmt="xlsx">XLSX</button>
+      <span id="exportStatus" class="muted"></span>
+    </div>
   </div>
 
   <div class="card">
@@ -152,6 +159,10 @@ function log(line, cls) {
   el.scrollTop = el.scrollHeight;
 }
 function esc(s) { const d = document.createElement("td"); d.textContent = String(s ?? ""); return d.outerHTML; }
+function escHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => (
+    {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+}
 
 async function refreshHealth() {
   try {
@@ -177,7 +188,9 @@ async function refreshReports() {
     const r = await api("/api/reports");
     $("reports").innerHTML = r.reports.length
       ? r.reports.slice(0, 8).map(x =>
-          `<div>${esc(x.mtime_str)} · ${esc(x.name)} · ${(x.bytes/1024).toFixed(1)} KB</div>`).join("")
+          `<div>${escHtml(x.mtime_str)} · <a href="/api/reports/${encodeURIComponent(x.name)}" ` +
+          `download="${escHtml(x.name)}">${escHtml(x.name)}</a> · ` +
+          `${((x.size ?? x.bytes) / 1024).toFixed(1)} KB</div>`).join("")
       : '<span class="muted">reports/ 目录暂无文件</span>';
   } catch (e) { $("reports").textContent = "获取失败：" + e.message; }
 }
@@ -190,6 +203,8 @@ async function startTest() {
   if (!path) { log("请先填写设备清单路径"); return; }
   $("log").textContent = ""; $("results").style.display = "none";
   $("results").querySelector("tbody").innerHTML = "";
+  $("exportRow").style.display = "none";
+  $("exportStatus").textContent = "";
   try {
     const t = await api("/api/tasks", {
       method: "POST", headers: {"Content-Type": "application/json"},
@@ -216,6 +231,7 @@ async function pollTask() {
     if (t.state !== "running" && t.state !== "pending") {
       clearInterval(pollTimer); pollTimer = null; setState(false);
       $("tstatus").textContent = "任务结束：" + t.state;
+      if (t.state === "ok") $("exportRow").style.display = "";
       refreshHealth(); refreshReports();
     }
   } catch (e) { clearInterval(pollTimer); setState(false); log("轮询失败：" + e.message, "bad"); }
@@ -234,6 +250,24 @@ async function cancelTask() {
   try { await api("/api/tasks/" + currentTask + "/cancel", {method: "POST"}); } catch (e) {}
 }
 
+async function exportTask(fmt) {
+  if (!currentTask) return;
+  $("exportStatus").textContent = "导出中…";
+  try {
+    const res = await api("/api/reports/export", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({task_id: currentTask, format: fmt})
+    });
+    const href = "/api/reports/" + encodeURIComponent(res.name);
+    $("exportStatus").innerHTML =
+      `已导出 <a href="${href}" download="${escHtml(res.name)}">${escHtml(res.name)}</a> ` +
+      `(${res.size} 字节)`;
+    refreshReports();
+  } catch (e) {
+    $("exportStatus").textContent = "导出失败：" + e.message;
+  }
+}
+
 function refreshAll() {
   refreshHealth(); refreshGateways(); refreshReports();
 }
@@ -243,6 +277,9 @@ $("cancel").onclick = cancelTask;
 $("login").onclick = login;
 $("logout").onclick = logout;
 $("token").addEventListener("keydown", (e) => { if (e.key === "Enter") login(); });
+document.querySelectorAll(".export-btn").forEach((btn) => {
+  btn.onclick = () => exportTask(btn.dataset.fmt);
+});
 refreshAll();
 setInterval(refreshHealth, 15000);
 </script>

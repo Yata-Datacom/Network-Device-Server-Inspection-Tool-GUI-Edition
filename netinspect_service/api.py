@@ -12,6 +12,8 @@
 | GET/POST /api/presets         | 命令预设（§3.3） |
 | DELETE /api/presets/{name}    | 删除预设 |
 | GET  /api/reports             | 最近报告（§6） |
+| POST /api/reports/export      | 从已完成任务导出报告（§3 #14/#15、§6）→ {name,format,size} |
+| GET  /api/reports/{name}      | 下载 reports/ 下的报告文件（附件响应，§6） |
 | POST /api/tasks               | 启动任务 {kind, params} → {task_id, state}（§5） |
 | GET  /api/tasks               | 任务列表 |
 | GET  /api/tasks/{id}          | 任务详情（含最近事件，params 脱敏） |
@@ -55,12 +57,18 @@ from .engine import HeadlessEngine
 from .tasks import (TaskManager, build_manager, op_gateways, op_templates,
                     op_profiles_list, op_profile_save, op_profile_delete,
                     op_presets_list, op_preset_save, op_preset_delete,
-                    op_reports)
+                    op_reports, op_export_report, op_report_file,
+                    ReportExportError)
 
 _STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 _TOKEN_IN_URL_RE = re.compile(r"(?i)([?&](?:token|access_token)=)[^&\s\"']+")
+_REPORT_MEDIA_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
 
 
 def _is_loopback(host: str) -> bool:
@@ -215,6 +223,14 @@ def create_app(manager: Optional[TaskManager] = None,
     class AuthRequest(BaseModel):
         token: str
 
+    class ExportRequest(BaseModel):
+        task_id: str
+        format: str = ""
+
+    def _report_error(exc: ReportExportError):
+        return JSONResponse(status_code=exc.status_code,
+                            content={"error": exc.error, "detail": exc.detail})
+
     # ── 浏览器会话换取（HttpOnly cookie；token 不进 URL/日志） ───────────
     @app.post("/auth/session")
     def auth_session(req: AuthRequest):
@@ -280,6 +296,31 @@ def create_app(manager: Optional[TaskManager] = None,
     @app.get("/api/reports")
     def reports():
         return {"reports": op_reports(engine)}
+
+    @app.post("/api/reports/export")
+    def reports_export(req: ExportRequest):
+        try:
+            task = manager.get(req.task_id)
+        except KeyError:
+            return JSONResponse(status_code=404,
+                                content={"error": "task_not_found",
+                                         "detail": f"任务不存在: {req.task_id}"})
+        try:
+            return op_export_report(engine, task, req.format)
+        except ReportExportError as exc:
+            return _report_error(exc)
+
+    @app.get("/api/reports/{name:path}")
+    def reports_download(name: str):
+        try:
+            path = op_report_file(engine, name)
+        except ReportExportError as exc:
+            return _report_error(exc)
+        media_type = _REPORT_MEDIA_TYPES.get(
+            os.path.splitext(name)[1].lower(), "application/octet-stream")
+        return FileResponse(
+            path, media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
     # ── 任务 ────────────────────────────────────────────────────────────
     @app.post("/api/tasks")
