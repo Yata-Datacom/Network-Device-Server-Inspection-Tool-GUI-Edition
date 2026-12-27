@@ -34,6 +34,8 @@ from __future__ import annotations
 
 import os
 import queue
+import subprocess
+import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -46,6 +48,17 @@ try:
 except Exception:
     RE = None
 import ring_parsers as RP
+
+
+def _open_path(path) -> None:
+    """用系统默认程序打开文件/目录（跨平台：startfile / open / xdg-open）。"""
+    if sys.platform == "win32":
+        os.startfile(path)                    # noqa: S606
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 # ── 各厂商的"环路/健康"命令集（按《环路检测-规则清单》§1）────────────────
 # 说明：解析器目前只完整实现华为；其他厂商的命令可以先跑起来（结果会被记入
@@ -967,7 +980,7 @@ class RingAlertPanel(ttk.Frame):
         self.status_var.set(f"已导出：{fp}")
         if messagebox.askyesno("导出完成", f"已保存到：\n{fp}\n\n现在打开吗？", parent=self):
             try:
-                os.startfile(fp)          # noqa: S606
+                _open_path(fp)
             except Exception as e:
                 messagebox.showerror("打开失败", str(e), parent=self)
 
@@ -976,7 +989,7 @@ class RingAlertPanel(ttk.Frame):
         if not os.path.exists(p):
             self._reload_rules()
         try:
-            os.startfile(p)               # noqa: S606
+            _open_path(p)
             self.status_var.set(f"已打开规则表：{p}（改完点「重新加载规则」）")
         except Exception as e:
             messagebox.showerror("打开失败", f"{p}\n{e}", parent=self)

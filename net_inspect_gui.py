@@ -1155,6 +1155,32 @@ def setup_app_style(root: tk.Tk) -> None:
 # 流量测试核心 / Traffic Test Core (merged from test_A → V3)
 # ═══════════════════════════════════════════════════════════════
 
+def _detect_gateways_posix() -> List[Tuple[str, str]]:
+    """Linux/macOS 默认网关探测：解析 ``ip -4 route show default`` 输出。
+
+    输出形如 ``default via 192.168.1.1 dev eth0 proto dhcp metric 100``，
+    每行取网关 IP 与网卡名，按网关 IP 去重（同网关只保留第一条）。
+    ``ip`` 命令缺失或超时返回空列表（页面仍可手工填写），绝不抛异常。
+    """
+    results: List[Tuple[str, str]] = []
+    seen = set()
+    try:
+        proc = subprocess.run(["ip", "-4", "route", "show", "default"],
+                              capture_output=True, text=True, timeout=5)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return []
+    for line in (proc.stdout or "").strip().splitlines():
+        m = re.search(r"default\s+via\s+(\S+)\s+dev\s+(\S+)", line)
+        if not m:
+            continue
+        gw_ip, iface = m.group(1), m.group(2)
+        if gw_ip in seen:
+            continue
+        seen.add(gw_ip)
+        results.append((f"{gw_ip}  ({iface})", gw_ip))
+    return results
+
+
 def detect_gateways() -> List[Tuple[str, str]]:
     """探测本机默认网关列表（供流量测试页自动填充"目标网关"）。
 
@@ -1169,6 +1195,8 @@ def detect_gateways() -> List[Tuple[str, str]]:
     :易错点: 依赖 Windows + powershell 环境，非 Windows 会抛 FileNotFoundError
              被捕获后返回 []；每行要求恰好含一个 '|' 分隔符，格式不对的行直接跳过。
     """
+    if platform.system() != "Windows":
+        return _detect_gateways_posix()
     cmd = (
         "Get-NetRoute -DestinationPrefix '0.0.0.0/0' | "
         "ForEach-Object { '{0}|{1}' -f $_.NextHop, $_.InterfaceAlias }"
@@ -1177,7 +1205,8 @@ def detect_gateways() -> List[Tuple[str, str]]:
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-Command", cmd],
             capture_output=True, text=True, timeout=10,
-            creationflags=subprocess.CREATE_NO_WINDOW
+            # CREATE_NO_WINDOW 属性仅 Windows 存在；非 Windows 传 0（等同不设置）
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         )
     except FileNotFoundError:
         return []
@@ -2510,21 +2539,37 @@ def _local_mac() -> bytes:
       * 必须处理“本机有多个网卡/虚拟网卡”的情况——正则取第一个匹配即可，
         探测只要一个可用的源 MAC，不必精确到用户选中的网卡。
     """
-    try:
-        out = subprocess.run(["getmac", "/fo", "csv", "/nh"], capture_output=True,
-                             text=True, encoding="gbk", errors="replace",
-                             timeout=5, creationflags=_NO_WINDOW).stdout or ""
-        m = re.search(r"([0-9a-f]{2}-[0-9a-f]{2}-[0-9a-f]{2}-[0-9a-f]{2}-[0-9a-f]{2}-[0-9a-f]{2})",
-                      out, re.I)
-        if m:
-            return bytes.fromhex(m.group(1).replace("-", ""))
-    except Exception:
-        pass
+    if os.name == "nt":
+        try:
+            out = subprocess.run(["getmac", "/fo", "csv", "/nh"], capture_output=True,
+                                 text=True, encoding="gbk", errors="replace",
+                                 timeout=5, creationflags=_NO_WINDOW).stdout or ""
+            m = re.search(r"([0-9a-f]{2}-[0-9a-f]{2}-[0-9a-f]{2}-[0-9a-f]{2}-[0-9a-f]{2}-[0-9a-f]{2})",
+                          out, re.I)
+            if m:
+                return bytes.fromhex(m.group(1).replace("-", ""))
+        except Exception:
+            pass
+    else:
+        # Linux/macOS：uuid.getnode() 从系统读取硬件地址（Linux 读
+        # /sys/class/net）；找不到网卡时返回带本地位的随机值——对 DHCP
+        # Discover 的 chaddr 字段来说够用，不追求精确到具体网卡。
+        try:
+            import uuid
+            node = uuid.getnode()
+            if node:
+                return node.to_bytes(6, "big")
+        except Exception:
+            pass
     return b"\x00\x00\x00\x00\x00\x00"
 
 
 def icmp_ping(host: str, count: int = 4, timeout: float = 2.0) -> tuple:
     """标准 ICMP ping（调用系统 ping 命令，无需管理员权限）。
+
+    平台分支：Windows 用 -n/-w（毫秒）+ GBK 解码 + 隐藏控制台窗口；
+    Linux/macOS 用 -c/-W（秒）+ UTF-8 解码；不可达判定额外识别
+    100% packet loss / 100% 丢包；时延正则兼容 time=32 ms 与 time<0.05 ms。
 
     返回:
         (reachable, rtt_list, err) 三元组：
@@ -2549,21 +2594,27 @@ def icmp_ping(host: str, count: int = 4, timeout: float = 2.0) -> tuple:
         unreachable/timed out；而只有 TTL/存活/bytes 没有时延的回复
         （典型如首包被丢弃但后续可达）也要判为可达，不能漏判。
     """
+    if os.name == "nt":
+        cmd = ["ping", "-n", str(count), "-w", str(int(timeout * 1000)), host]
+        enc, extra = "gbk", {"creationflags": _NO_WINDOW}
+    else:
+        # Linux/macOS：-c 个数、-W 秒；输出 UTF-8；无需隐藏窗口
+        cmd = ["ping", "-c", str(count), "-W", "%g" % timeout, host]
+        enc, extra = "utf-8", {}
     try:
         out = subprocess.run(
-            ["ping", "-n", str(count), "-w", str(int(timeout * 1000)), host],
-            capture_output=True, text=True, encoding="gbk", errors="replace",
-            timeout=count * (timeout + 1) + 5,
-            creationflags=_NO_WINDOW).stdout or ""
+            cmd, capture_output=True, text=True, encoding=enc, errors="replace",
+            timeout=count * (timeout + 1) + 5, **extra).stdout or ""
     except subprocess.TimeoutExpired:
         return False, [], "ping 命令超时"
     except OSError as e:
         return False, [], f"ping 命令失败: {e}"
-    rtts = [float(m) for m in re.findall(r"(?:time|时间)[=<](\d+)ms", out, re.I)]
+    rtts = [float(m) for m in re.findall(r"(?:time|时间)[=<](\d+(?:\.\d+)?)\s*ms", out, re.I)]
     if rtts:
         return True, rtts[:count], None
     low = out.lower()
-    if "unreachable" in low or "无法访问" in out or "timed out" in low or "超时" in out:
+    if ("unreachable" in low or "无法访问" in out or "timed out" in low or "超时" in out
+            or "100% packet loss" in low or "100% 丢包" in out):
         return False, [], None
     if "ttl" in low or "存活" in out or "bytes" in low:
         return True, [], None
@@ -2792,7 +2843,8 @@ def dhcp_probe(timeout: float = 6.0) -> tuple:
 
 
 def _arp_lookup(ip: str) -> str:
-    """用系统命令 `arp -a <ip>` 查询某 IP 对应的 MAC 地址。
+    """查询某 IP 对应的本机 ARP 表 MAC 地址（Windows: `arp -a <ip>`；
+    Linux: `ip neigh show <ip>`，缺失时退回 `arp -an`）。
 
     参数:
         ip: 要查询的目标 IP。
@@ -2810,11 +2862,33 @@ def _arp_lookup(ip: str) -> str:
         会据此区分“跨网段”与“真不可达”）。
     """
     try:
-        out = subprocess.run(["arp", "-a", ip], capture_output=True, text=True,
-                             encoding="gbk", errors="replace",
-                             timeout=5, creationflags=_NO_WINDOW).stdout or ""
-        m = re.search(r"([0-9a-f]{2}[:-][0-9a-f]{2}[:-][0-9a-f]{2}[:-][0-9a-f]{2}[:-][0-9a-f]{2}[:-][0-9a-f]{2})",
-                      out, re.I)
+        if os.name == "nt":
+            out = subprocess.run(["arp", "-a", ip], capture_output=True, text=True,
+                                 encoding="gbk", errors="replace",
+                                 timeout=5, creationflags=_NO_WINDOW).stdout or ""
+        else:
+            # Linux：优先 iproute2 `ip neigh show <ip>`（lladdr 字段）；
+            # 未安装或查不到时退回 net-tools `arp -an`。输出均为 UTF-8。
+            out = ""
+            try:
+                out = subprocess.run(["ip", "neigh", "show", ip], capture_output=True,
+                                     text=True, encoding="utf-8", errors="replace",
+                                     timeout=5).stdout or ""
+            except FileNotFoundError:
+                pass
+            if "lladdr" not in out.lower():
+                try:
+                    out2 = subprocess.run(["arp", "-an"], capture_output=True,
+                                          text=True, encoding="utf-8",
+                                          errors="replace", timeout=5).stdout or ""
+                    if out2:
+                        out = (out + "\n" + out2) if out else out2
+                except Exception:
+                    pass
+        m = re.search(r"lladdr\s+([0-9a-f]{2}(?::[0-9a-f]{2}){5})", out, re.I)
+        if not m:
+            m = re.search(r"([0-9a-f]{2}[:-][0-9a-f]{2}[:-][0-9a-f]{2}[:-][0-9a-f]{2}[:-][0-9a-f]{2}[:-][0-9a-f]{2})",
+                          out, re.I)
         return m.group(1).replace("-", ":").lower() if m else ""
     except Exception:
         return ""

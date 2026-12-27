@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tkinter as tk
 from pathlib import Path
@@ -21,7 +22,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import netinspect_secrets as vault
 
-__version__ = "6.3.0"
+__version__ = "6.4.0"
 
 BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 V5_DIR = os.path.join(BASE_DIR, "v5")
@@ -37,6 +38,17 @@ from net_inspect_gui_v5 import (  # noqa: E402
     TrafficTestPanel,
     setup_app_style,
 )
+
+
+def _open_path(path) -> None:
+    """用系统默认程序打开文件/目录（跨平台：startfile / open / xdg-open）。"""
+    if sys.platform == "win32":
+        os.startfile(path)                    # noqa: S606
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 # ── palette ──────────────────────────────────────────────────────────────
 NAVY = "#0b1f3a"
@@ -572,7 +584,7 @@ class InspectionStudio(NetworkInspectGUI):
     def _open_dir(self, path: str) -> None:
         try:
             os.makedirs(path, exist_ok=True)
-            os.startfile(path)
+            _open_path(path)
         except OSError as exc:
             messagebox.showerror("打开失败", str(exc))
 
@@ -586,7 +598,7 @@ class InspectionStudio(NetworkInspectGUI):
         target = Path(base.REPORT_DIR) / name
         if target.is_file():
             try:
-                os.startfile(str(target))
+                _open_path(str(target))
             except OSError as exc:
                 messagebox.showerror("打开失败", str(exc))
 

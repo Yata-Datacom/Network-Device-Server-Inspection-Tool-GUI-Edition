@@ -11,12 +11,12 @@
 <a href="https://github.com/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/build?style=for-the-badge&label=Build%20EXE&color=5E81AC&logo=githubactions&logoColor=white" alt="Build EXE" /></a>
 <a href="https://github.com/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/releases"><img src="https://img.shields.io/github/v/release/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition?style=for-the-badge&color=5E81AC&label=Download" alt="Download" /></a>
 <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.10%2B-5E81AC?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+" /></a>
-<img src="https://img.shields.io/badge/platform-Windows-81A1C1?style=for-the-badge&logo=windows11&logoColor=white" alt="Platform: Windows" />
+<img src="https://img.shields.io/badge/platform-Windows%20%2F%20Linux-81A1C1?style=for-the-badge&logo=windows11&logoColor=white" alt="Platform: Windows / Linux" />
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-8FBCBB?style=for-the-badge" alt="License: MIT" /></a>
 
 </div>
 
-> An SSH inspection studio for network operations and on-site engineers: one Windows PC and one device list are enough to run multi-vendor inspection, config backup, traffic tests and ring alerting in one pass.
+> An SSH inspection studio for network operations and on-site engineers: one Windows or Linux PC and one device list are enough to run multi-vendor inspection, config backup, traffic tests and ring alerting in one pass.
 
 <p align="center">
   <img src="assets/studio-v6-dashboard.png" width="920" alt="Network Inspection Studio 6.0" />

@@ -5,6 +5,36 @@
 
 > 3.x 及更早版本早于本 CHANGELOG 建立，详见 git 提交历史与 Releases 页。
 
+## [6.4.0] - 2026-12-27
+
+### Added
+
+- **Linux 平台支持**：巡检引擎与 Studio 外壳在 Linux（实体机 / WSL2）下可用：
+  - 网关探测：非 Windows 走 `ip -4 route show default`（原仅 PowerShell/Windows）；
+  - `icmp_ping`：Linux 用 `-c/-W` + UTF-8 解析，不可达判定识别 `100% packet loss`
+    / `100% 丢包`（原仅 Windows `-n/-w` + GBK）；
+  - `_local_mac`：Linux 用 `uuid.getnode()`（原仅 `getmac`）；
+  - `_arp_lookup`：Linux 优先 `ip neigh show`（lladdr），缺失时退回 `arp -an`；
+  - 打开文件/目录：`os.startfile` → 跨平台 `_open_path`（startfile / open /
+    xdg-open），覆盖 v6 外壳、环路告警面板与独立分析器；
+  - 凭据保险箱：非 Windows 由「base64 明文」升级为 **Fernet 密钥文件加密**
+    （新增平台标记依赖 `cryptography`；密钥在
+    `~/.config/network_inspection_studio/vault.key`，0600 权限）；未安装
+    `cryptography` 时仍降级为明文并在 UI 明确标注。
+- **CI 新增 ubuntu-latest pytest 任务**：xvfb 无头 + python3-tk，在 Linux 上跑全量测试。
+- 新增 `tests/test_platform_compat.py`：ping / ARP / 网关的平台分支与凭据保险箱
+  Fernet 层级测试（Windows 与 Linux 均可运行）。
+
+### Fixed
+
+- 修复潜在崩溃：`subprocess.CREATE_NO_WINDOW` 属性在 Linux 上不存在，网关探测
+  函数在 Linux 被调用时会抛 `AttributeError`（现按平台条件取值）。
+
+### Changed
+
+- `pyproject.toml` classifier 与 README 平台徽标更新为 Windows / Linux；版本升至
+  6.4.0，打包产物名 `Network Inspection Studio 6.4`。
+
 ## [6.3.0] - 2026-10-31
 
 ### Added

@@ -1,22 +1,19 @@
 """Credential vault tests: DPAPI round-trip and no plaintext on disk."""
 from __future__ import annotations
 
-import tkinter as tk
-
 import net_inspect_v6 as v6
 import netinspect_secrets as vault
 
 
 def test_vault_roundtrip():
     token = vault.protect("demo-secret")
-    assert token.startswith(("dpapi:1:", "plain:1:"))
+    assert token.startswith(("dpapi:1:", "file:1:", "plain:1:"))
     assert vault.unprotect(token) == "demo-secret"
     assert vault.unprotect("") == ""
 
 
-def test_profiles_are_encrypted_on_disk(tmp_path, monkeypatch):
-    root = tk.Tk()
-    root.withdraw()
+def test_profiles_are_encrypted_on_disk(tmp_path, monkeypatch, tk_root):
+    root = tk_root
     try:
         app = v6.InspectionStudio(root)
         target = tmp_path / "profiles.json"

@@ -25,6 +25,24 @@ jobs:
       - name: Run tests
         run: python -m pytest -q
 
+  test-linux:
+    name: pytest (ubuntu-latest)
+    # 核心逻辑跨平台；在 Linux 上跑全量测试（Tkinter 界面用 xvfb 无头运行）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install system deps (Tk + headless X)
+        run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Run tests (headless X)
+        run: xvfb-run -a python -m pytest -q
+
   lint:
     name: ruff (ubuntu-latest)
     # 纯静态检查，不需要 Tkinter，放 Linux 上跑更便宜
