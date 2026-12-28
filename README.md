@@ -258,6 +258,8 @@ network_A/
 ├── assets/                      # screenshots
 ├── NetworkInspectionV6.spec     # PyInstaller spec (Studio, onefile)
 ├── NetworkInspectionV6-onedir.spec  # PyInstaller spec (Studio, onedir — 推荐发布形态)
+├── NetworkInspectionConsole.spec    # PyInstaller spec (Web 控制台服务, onedir)
+├── netinspect_console.py            # Web 控制台桌面启动器（起 127.0.0.1:8377 + 开浏览器）
 └── pyproject.toml
 ```
 
@@ -277,9 +279,17 @@ ruff check .
 
 # build the app folder (Windows, recommended: onedir -> dist/Network Inspection Studio 6.6/)
 python -m PyInstaller --clean --noconfirm NetworkInspectionV6-onedir.spec
+# build the Web console package (Windows, onedir -> dist/Network Inspection Console 6.6/)
+python -m PyInstaller --clean --noconfirm NetworkInspectionConsole.spec
 # onefile single exe (may fail to start on machines where the bootloader cannot create %TEMP%\_MEIxxxx)
 python -m PyInstaller --clean --noconfirm NetworkInspectionV6.spec
 cd v5 && python -m PyInstaller --clean --noconfirm NetworkInspectionV5.spec   # legacy V5
+```
+
+**Web 控制台包**（`dist/Network Inspection Console 6.6/`）：双击 `Network Inspection Console 6.6.exe`，
+它会在 `127.0.0.1:8377` 起 netinspectd、写 `token.txt` 并自动打开浏览器到 `/ ?token=...`；
+`reports/ backups/ baselines/ data/` 都落在 exe 同目录。关闭控制台窗口即停止服务。
+```bash
 ```
 
 - CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — pytest on Windows and on Linux (xvfb, python3-tk), ruff `E9/F/B` gate; [`.github/workflows/build.yml`](.github/workflows/build.yml) — tag or manual → V6 + V5 exe artifacts

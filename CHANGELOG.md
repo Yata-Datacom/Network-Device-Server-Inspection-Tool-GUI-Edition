@@ -7,6 +7,15 @@
 
 ## [6.6.0] - 2026-12-28
 
+### Added (console 包)
+
+- **Web 控制台独立打包（`NetworkInspectionConsole.spec` + `netinspect_console.py`）**：
+  双击即用的 onedir 包 `Network Inspection Console 6.6`，内含正式 Web 控制台静态资源
+  （`netinspect_service/static/**`）与 v5 引擎；启动 `127.0.0.1:8377`、写入 `token.txt`、
+  自动用浏览器打开带 token 的地址（服务端换成 HttpOnly cookie）；已运行时再次双击
+  复用既有实例直接开浏览器。实测 `/api/health` 6.6.0、`/`、`/static/js/app.js`、
+  背景图、`/api/system/gateways` 全部 200。
+
 ### Fixed
 
 - **打包形态改为 onedir（发布资产换成 zip）**：onefile 的 PyInstaller bootloader 在

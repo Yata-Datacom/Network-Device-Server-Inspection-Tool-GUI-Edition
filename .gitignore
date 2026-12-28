@@ -41,11 +41,13 @@ ring_analyzer.py
 机械工具巡检.zip
 机械工具巡检/
 .pytest_cache/
-Ѳ�칤�ߵ���.zip
+Ѳ�칤�ߵ���.zip
 profiles.json
 presets.json
 *.nadt
 !NetworkInspectionV6.spec
+!NetworkInspectionV6-onedir.spec
+!NetworkInspectionConsole.spec
 baselines/
 
 # 本地构建/工具产物
