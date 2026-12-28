@@ -1,4 +1,4 @@
-"""netinspect_service —— Linux 服务化形态（v6.5.0）。
+"""netinspect_service —— Linux 服务化形态（v6.6.0）。
 
 架构决策（详见 docs/LINUX_SERVICE.md）：
 - **Linux**：常驻服务 ``netinspectd``（引擎 + 任务管理 + HTTP API + 占位 Web 控制台），
@@ -10,4 +10,4 @@
 fastapi/uvicorn（``pip install -e ".[service]"``，仅 Linux 部署需要）。
 """
 
-__version__ = "6.5.0"
+__version__ = "6.6.0"

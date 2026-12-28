@@ -1,6 +1,6 @@
 # 前后端交接书 / Frontend & Backend Handoff
 
-> 适用版本：v6.5.0（`netinspectd` Linux 服务化形态）
+> 适用版本：v6.6.0（`netinspectd` Linux 服务化形态 + 正式 Web 控制台）
 > 事实来源：`docs/INTERFACE_CONTRACT.md`（契约）与代码。本文与契约冲突时**以契约为准**；本文只是「现状 + 怎么接着干」的导航。
 > 三条铁律：
 > 1. **契约 §1–§11 不得擅自改动**；要改先在 `docs/INTERFACE_CONTRACT.md` 的 §11 变更约定下提，再改代码。
@@ -14,8 +14,9 @@
 | 侧 | 位置 | 现状 | 下一位接手人要做的 |
 |---|---|---|---|
 | 后端 | `netinspect_service/`（`api.py` / `tasks.py` / `engine.py` / `cli.py`） | P0 骨架 + P1「token 鉴权」「报告导出 API」已落地；5 种能力（`connectivity` `inspect_single` `inspect_batch` `backup` `baseline`） | 按契约 §4 补齐剩余 P1 能力（**流量测试收发**是最近一项）、systemd 真机验证、known_hosts、任务视图细节 |
-| 前端 | `netinspect_service/static/index.html` | **占位控制台**（单文件原生 JS，无构建链），只演示登录/健康/连通性任务/导出 | 按 `docs/INTERFACE_CONTRACT.md` + §9 设计令牌与 10 个工作区，做**正式 Web 控制台**，复用同一组 `/api/*` |
+| 前端 | `netinspect_service/static/`（index.html + styles.css + js/） | **正式 Web 控制台已落地**（零构建链、零外部依赖、离线可用）：契约 §9.1 的 10 个工作区全部接上 `/api/*`，SSE 优先 | 补齐后端只读缺口：备份文件列表/下载、环路判据列表、环路报告导出（当前均为禁用态说明） |
 | 桌面 | `net_inspect_v6.py` + `v5/` | 功能完整、Windows 打包（`*.spec`） | 不动；只当行为参照，改它必须同步 CHANGELOG |
+| Agent 接入 | `docs/HANDOFF_AGENT_INTEGRATION.md` | 仅规格书，**尚未实现** | 按该文档三阶段推进：CLI 自描述 → MCP → LLM 端点 |
 
 ---
 
@@ -112,16 +113,17 @@ pytest -q                                   # Windows：345 过 / 16 跳；WSL �
 
 ## 2. 前端交接
 
-### 2.1 现状：占位控制台做了什么
+### 2.1 现状：正式 Web 控制台（已落地）
 
-文件：`netinspect_service/static/index.html`（单文件、内联 CSS/JS、零依赖、无构建链）。它只覆盖 P0 演示：
+文件布局：`static/index.html`（外壳）+ `static/styles.css` + `static/js/{core,app,ui,icons,space}.js` + `static/js/views/*.js`（10 个工作区各一个）+ `static/assets/`（背景图）。原生 ES Module，**零构建链、零 CDN/外部字体依赖**，离线可用；`api.py` 只多了一个 `StaticFiles` 挂载 `/static`，**daemon 零额外运行时依赖**。
 
-- **鉴权**：所有请求走 `api(path, opts)`（`fetch` + `credentials: "same-origin"`）；401 → 弹出令牌卡片 → `POST /auth/session` 换 cookie，令牌输入框立刻清空、**不写 localStorage/sessionStorage**；登出 `POST /auth/logout`。
-- **状态**：`GET /api/health`（15s 轮询，徽章：在线/版本/能力/任务数）、`GET /api/system/gateways`、`GET /api/reports`。
-- **任务**：唯一入口是 `connectivity`，表单字段 `devfile`(设备清单路径) + `smoke`(SSH 冒烟)；**轮询** `GET /api/tasks/{id}` 每 700ms 取 `events.slice(loggedCount)` 做增量渲染（SSE 端点存在但占位页未接），`kind === "device"` 事件用 `payload` 渲一行表格；取消按钮调 `/cancel`。
-- **表格列**：IP/主机、类型、Ping、TCP 22、SSH、耗时、结果、证据/错误；配色 `.ok` 绿 / `.warn` 琥珀 / `.bad` 红（结果词 `通过`→ok，`不可达`→bad，其余 warn）。
-- **导出**：任务 `state === "ok"` 后出现 HTML/CSV/XLSX 按钮 → `POST /api/reports/export` → 拿到 `name` 后拼 `/api/reports/<name>` 下载链接；失败只显示 `detail`。
-- **设计令牌**（CSS 变量，正式版沿用）：`--navy #0b1f3a`、`--accent #2563eb`、`--bg #f1f5f9`、`--fg #0f172a`、`--muted #64748b`、`--line #dbe3ef`、`--green #16a34a`、`--amber #d97706`、`--red #dc2626`。
+- **鉴权**：所有请求走 `core.js` 的 `api`（`fetch` + `credentials: "same-origin"`）；401 → 弹出令牌卡片 → `POST /auth/session` 换 HttpOnly cookie，令牌输入框立刻清空、**不写 localStorage/sessionStorage**；登出 `POST /auth/logout`。令牌只出现在这一次请求体里。
+- **状态**：`GET /api/health` + `GET /api/{profiles,presets,reports,tasks}` 一次聚合成 `store`；`GET /api/system/gateways`、`GET /api/templates` 按需取。
+- **任务**：统一入口 `JobRun` → `POST /api/tasks` 拿 `task_id`；事件流**优先 SSE** `EventSource(/api/tasks/{id}/events)`，另起 900ms 轮询兜底（任务结束服务端主动断流属正常）。`core.js` 把服务端 `{kind: task|device|log|done}` 归一成界面词表，视图层不直接读服务端事件结构。
+- **十个工作区**：总览 / 单机巡检 / 批量巡检 / 配置备份 / 测试中心 / 流量测试 / 安全核查 / 主动探测 / 环路告警 / 连接档案，与契约 §9.1 一一对应。
+- **设备清单**：一律只提交**路径**（`devices: {path}`），由服务端解析 txt/xlsx；设备条目与口令都不进浏览器（契约 §3.1 / §8）。
+- **导出**：`POST /api/reports/export` 拿服务端返回的 `name`，再走 `GET /api/reports/{name}` 下载；前端不拼时间戳、不拼路径。`connectivity` 只允许 CSV（点 HTML/XLSX 得到服务端中文错误提示，不崩 UI）。
+- **视觉**：深色玻璃「瓷砖房间里的白色教堂」风格（背景图在 `static/assets/`）。契约 §9.2 的浅色令牌是**建议**不是硬约束；§9.3 的既定 UX 决策（环路默认故障视图优先、告警可下钻、逐行实时状态、宁可疑勿武断）已遵守。
 
 ### 2.2 正式 Web 控制台要做什么
 
@@ -137,14 +139,14 @@ pytest -q                                   # Windows：345 过 / 16 跳；WSL �
 
 | 优先级 | 缺口 | 说明 |
 |---|---|---|
-| P1 | 只接了 `connectivity` 一种能力 | `inspect_single/inspect_batch/backup/baseline` 已有 API 无 UI |
-| P1 | 未接 SSE | 现用 700ms 轮询，事件多时浪费；SSE 端已具备 |
-| P1 | 流量测试 UI 未有 | 等后端 traffic runner 落地后照 §4/§3.7 接 |
-| P1 | profiles / presets 无 UI | API 齐了（含保存/删除） |
-| P2 | 报告页无预览/筛选 | 只有下载链接 |
+| P1 | 备份文件无列表/下载接口 | 备份只落在服务端目录，控制台逐条显示路径；要列表/下载需新增只读端点（当前是禁用态说明） |
+| P1 | 环路判据列表接口缺失 | 控制台已用固定的 D1~D13 清单（v5 `RULE_CATALOG`）兜底并可勾选；服务端按引擎能力过滤未知 id，但引擎降级（如 V4 规则表缺 D8/D9）时前端清单不会自动变 |
+| P1 | 环路结果不支持导出 | `op_export_report` 只支持 `inspect_*`（html/csv/xlsx）与 `connectivity`（csv） |
+| P1 | 离线两期报告分析无服务端运行器 | 只有 `ring_online`；桌面版的 `analyze_reports` 未上服务端（工作区内已按禁用态说明） |
+| P2 | 报告页无预览/筛选 | 只有下载链接（HTML/CSV 可在弹层看文本） |
 | P2 | 任务历史无跨重启视图 | 任务态只在内存，重启即清空（设计如此，别假设持久化） |
 | P2 | 无 CSRF token | 目前靠 `SameSite=Strict` cookie；若要开放跨站嵌入必须补 |
-| P2 | 移动端/窄屏未适配 | 占位页固定 1100px 栅格 |
+| P2 | 移动端/窄屏未适配 | 布局按桌面 1440 设计，窄屏只做了精简降级 |
 
 ### 2.4 前端开发与自测
 
@@ -159,12 +161,16 @@ pytest -q tests/test_service.py
 ruff check .
 ```
 
+> `api.py` 已把 `static/` 挂到 `/static`（鉴权中间件只守 `/api/*`，静态资源与页面外壳放行）；
+> `index.html` 里的资源路径是绝对路径 `/static/...`，改动时不要退回相对路径。
+
 自测清单（最小验收）：
 1. 无 cookie 访问 `/api/health` → 401，页面出现令牌卡片而不是空白报错。
 2. 登录后刷新页面 → 仍在线（cookie 生效），页面源码/存储里搜不到令牌。
 3. 起 `connectivity` 任务（设备清单用 `devices.txt` 示例）→ 事件逐条出现、表格行递增、可取消。
 4. 任务 ok 后导出三种格式：`connectivity` 只允许 CSV，点 HTML/XLSX 应得到明确错误提示而不是崩掉 UI。
 5. 最近报告列表点下载能落文件；`../` 之类文件名被服务端 400 拒绝，前端不自行拼路径。
+6. 十个工作区逐个点一遍：页面不出现「页面加载失败」，浏览器 console 无报错；总览的任务能力表应列出 `/api/health` 的 `task_kinds` 全量。
 
 ---
 

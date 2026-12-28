@@ -21,7 +21,8 @@
 | POST /api/tasks/{id}/cancel   | 取消任务 |
 | POST /auth/session            | 浏览器用 token 换 HttpOnly 会话 cookie（JSON body） |
 | POST /auth/logout             | 清除会话 cookie |
-| GET  /                        | 占位 Web 控制台（/?token=... 可换 cookie 并 303 清理 URL） |
+| GET  /                        | Web 控制台外壳（/?token=... 可换 cookie 并 303 清理 URL） |
+| GET  /static/*                | 控制台静态资源（CSS / JS / 图片），不放行鉴权 |
 
 安全（契约 §8）：
 - **全部 /api/* 强制 token 鉴权**（含 SSE，默认 /api/health 也不例外）：
@@ -147,7 +148,8 @@ def create_app(manager: Optional[TaskManager] = None,
     """
     from fastapi import FastAPI, HTTPException, Request
     from fastapi.responses import (FileResponse, JSONResponse, RedirectResponse,
-                                   StreamingResponse)
+                                   Response, StreamingResponse)
+    from fastapi.staticfiles import StaticFiles
     from pydantic import BaseModel
 
     engine = engine or HeadlessEngine()
@@ -162,6 +164,11 @@ def create_app(manager: Optional[TaskManager] = None,
     app = FastAPI(title="netinspectd", version=__version__,
                   description="Network Inspection Studio —— Linux 服务化 API")
     app.state.token = token
+
+    # ── 静态资源（Web 控制台）──────────────────────────────────────────
+    # 契约 §4：控制台产物就是 static/ 下的静态文件，daemon 不引入任何额外运行时
+    # 依赖；中间件只守 /api/*，静态资源与页面外壳放行（拿不到 token 也看不到数据）。
+    app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
 
     def _token_matches(candidate: str) -> bool:
         if not candidate:
@@ -388,8 +395,10 @@ def create_app(manager: Optional[TaskManager] = None,
         page = os.path.join(_STATIC_DIR, "index.html")
         if os.path.exists(page):
             return FileResponse(page, media_type="text/html")
-        return FileResponse(os.path.join(_STATIC_DIR, "placeholder.txt"),
-                            media_type="text/plain")
+        fallback = os.path.join(_STATIC_DIR, "placeholder.html")
+        if os.path.exists(fallback):
+            return FileResponse(fallback, media_type="text/html")
+        return Response("控制台页面缺失", media_type="text/plain", status_code=500)
 
     return app
 

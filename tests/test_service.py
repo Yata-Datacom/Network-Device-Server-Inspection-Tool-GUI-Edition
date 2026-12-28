@@ -433,7 +433,7 @@ def test_cli_sends_token_and_hides_it(monkeypatch, capsys):
             state["seen"].append(self.headers.get("Authorization", ""))
             if self.path == "/api/health":
                 if self.headers.get("Authorization") == f"Bearer {state['expected']}":
-                    self._send_json(200, {"ok": True, "version": "6.5.0", "uptime": 1.0,
+                    self._send_json(200, {"ok": True, "version": "6.6.0", "uptime": 1.0,
                                           "task_kinds": ["connectivity"], "task_count": 0})
                 else:
                     self._send_json(401, {"error": "unauthorized",
@@ -471,7 +471,7 @@ def test_cli_sends_token_and_hides_it(monkeypatch, capsys):
 
         rc = cli.main(["--url", url, "--token", "cli-secret-token", "status"])
         out = capsys.readouterr()
-        assert rc == 0 and "6.5.0" in out.out
+        assert rc == 0 and "6.6.0" in out.out
         assert state["seen"][-1] == "Bearer cli-secret-token"
         assert "cli-secret-token" not in out.out + out.err
 

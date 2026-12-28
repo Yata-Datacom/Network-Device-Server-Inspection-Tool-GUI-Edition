@@ -5,10 +5,18 @@
 
 > 3.x 及更早版本早于本 CHANGELOG 建立，详见 git 提交历史与 Releases 页。
 
-## [Unreleased]
+## [6.6.0] - 2026-12-28
 
 ### Added
 
+- **Agent 接入交接书（`docs/HANDOFF_AGENT_INTEGRATION.md`）**：面向后续执行方
+  （本地 LLM / 开发者）的规格书，把「让 agent 驱动本软件」拆成三阶段——① CLI 自描述
+  （`--schema` / `capabilities` + 根目录 `AGENTS.md`）② MCP server（stdio，
+  工具压到 4–5 个，走 `tasks.py` 已有的 10 个 runner）③ LLM 对话端点（走契约
+  §11 变更约定）。文档含：代码锚点、10 个任务类型的参数/结果实证表、事件词表、
+  agent 场景专用红线（口令不给 agent、破坏性工具两段式确认、服务端硬上限）、
+  每阶段的落点与测试点、验收门禁与「不要做的事」清单。本文只描述方案，
+  **本轮未实现任何代码**。
 - **known_hosts 管理 + SSH 严格主机密钥校验（netinspect_service，P1 第七项）**：
   不新增 HTTP 路由；CLI 子命令为本地操作（不需要 daemon/token）。
   `engine.py` 新增 `known_hosts_path()`（环境变量 `NETINSPECT_KNOWN_HOSTS`
@@ -51,6 +59,38 @@
   不含 samples1/samples2 全量（体积控制）。CLI `ring` 子命令
   （`--ring-devfile` 必需 / `--interval-seconds` / `--rules` /
   `--device-class`；SSH 固定 22 端口）。
+
+### Changed
+
+- **正式 Web 控制台落地（`netinspect_service/static/`：占位页 → 十个工作区）**：
+  单文件占位页替换为完整控制台：新增 `static/index.html`（外壳）、
+  `static/styles.css`（深色玻璃「瓷砖房间里的白色教堂」风格，背景图
+  `static/assets/liminal-nave-cathedral-full.jpg`）、`static/js/` 下
+  `core.js`（API 客户端 / 令牌门 / 任务事件归一）、`app.js`（外壳、路由、
+  命令面板）、`ui.js`（组件库）、`icons.js`、`space.js`，以及
+  `views/` 下十个工作区（总览、单机巡检、批量巡检、配置备份、测试中心、
+  流量测试、安全核查、主动探测、环路告警、连接档案）。原生 ES Module，
+  **零构建链、零 CDN/外部字体依赖，离线可用**；旧占位页保留为
+  `static/placeholder.html`。
+  - **后端只做最小增量**：`api.py` 增加 `StaticFiles` 挂载 `/static`
+    （此前只回 `index.html`，CSS/JS/图片根本加载不到）；**未新增、未改动
+    任何契约端点**，鉴权中间件仍只守 `/api/*`。
+  - **令牌**：只经 `POST /auth/session` 换 HttpOnly cookie；不进 URL、
+    不进 localStorage/sessionStorage、不进 console（契约 §8）。
+  - **任务流**：SSE 优先（`EventSource`）+ 900ms 轮询兜底；`core.js` 把
+    服务端 `{kind: task|device|log|done}` 归一成界面词表，视图层只认归一
+    后的事件，不直接耦合服务端事件结构。
+  - **设备清单**：只提交路径、由服务端解析（txt/xlsx）；口令只在表单里
+    POST 给服务端，档案列表回显恒为 `******`。
+  - **未实现能力按禁用态呈现**：备份文件列表/下载、环路结果导出、离线两期
+    报告分析——工作区内都有明确说明，不静默消失。
+  - **环路判据可勾选**（契约 §9.3）：控制台内置 v5 `ring_rules.RULE_CATALOG`
+    的 D1~D13 清单（含信号名与跨设备标记），默认「基础项全开、D8/D9 默认关」，
+    勾选结果随 `rules` 参数提交；服务端按引擎实际能力过滤，未知 id 忽略并计入
+    warnings，不会中断分析。
+  - 验证：`pytest`（404 过 / 1 跳，`PYTHONUTF8=1`）与 `ruff check .`
+    全绿；真实 daemon（127.0.0.1:8377）上十个工作区逐个渲染无报错，
+    `connectivity` 任务逐行出结果并成功导出 CSV。
 
 ## [6.5.0] - 2026-12-27
 

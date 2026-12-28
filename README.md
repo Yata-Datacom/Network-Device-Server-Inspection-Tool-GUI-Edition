@@ -24,12 +24,15 @@
 
 ---
 
-## 🆕 What's new in 6.5.0
+## 🆕 What's new in 6.6.0
 
+- **Production web console** — the single placeholder page is replaced by a full 10-workspace console (command deck, single / batch inspection, backup, test center, traffic test, security check, active probe, ring alerts, connection profiles) built from native ES modules under `netinspect_service/static/`; zero build chain, zero CDN and external fonts, works offline. Backend change is limited to mounting `/static` — no contract endpoint added or changed.
+- **P1 complete** — `traffic_send` / `traffic_recv`, `security_check`, `probe` and `ring_online` all run on the existing `POST /api/tasks` + SSE progress/cancel (no new HTTP routes); `netinspect-cli known-hosts` adds known_hosts management and SSH strict host-key verification (on by default, `NETINSPECT_HOSTKEY_STRICT=0` to opt out).
+- **Agent integration handoff** — `docs/HANDOFF_AGENT_INTEGRATION.md` lays out CLI self-description → MCP server → LLM endpoint (design only, no code yet).
 - **Linux service mode `netinspectd`** — a daemon + `netinspect-cli` + web console + REST/SSE API for headless Linux hosts. Windows stays a single exe and does not load the service package.
 - **Token auth on every `/api/*`** (including SSE and `/api/health`) — `hmac.compare_digest` compare, token from `NETINSPECT_TOKEN` > `--token` > auto-generated (printed once, or `--token-file` 0600). Non-loopback binds without a token refuse to start. Tokens never appear in logs, events, error messages or URLs (access-log `token=***`).
 - **Report export API** — `POST /api/reports/export` (`html` / `csv` / `xlsx` for single & batch inspection, `csv` for connectivity) and `GET /api/reports/{name}` download; the engine's report generators are reused, never re-implemented.
-- **Task kinds available now**: `connectivity`, `inspect_single`, `inspect_batch`, `backup`, `baseline`. Traffic test, security audit, active probes and ring sampling are planned P1.
+- **Task kinds available now**: `connectivity`, `inspect_single`, `inspect_batch`, `backup`, `baseline`, `traffic_send`, `traffic_recv`, `security_check`, `probe`, `ring_online`.
 - **Linux desktop support (6.4.0)** — gateway detection, ICMP, ARP/MAC lookup, file opening, CJK font fallback, and the credential vault upgraded from base64 to a **Fernet key file** (`~/.config/network_inspection_studio/vault.key`, 0600); `profiles.json` tightened to 0600.
 - Also since 6.2: test center (connectivity + config baseline), credential vault, one-click inspection, report center, 10-workspace Studio shell, built-in inspection templates (6.3.0).
 - Full history: [CHANGELOG](CHANGELOG.md).
@@ -52,6 +55,7 @@
 - [Linux service architecture](docs/LINUX_SERVICE.md) — `netinspectd` daemon, CLI, web console, API reference and verification status
 - [Frontend/backend interface contract](docs/INTERFACE_CONTRACT.md) — source of truth for API / model / error semantics
 - [Frontend & backend handoff](docs/HANDOFF_FRONTEND_BACKEND.md) — where the code lives, how to add a capability, known gaps
+- [Agent integration handoff](docs/HANDOFF_AGENT_INTEGRATION.md) — spec for letting agents drive the tool via CLI / MCP / LLM endpoint
 
 ---
 

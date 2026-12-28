@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "network-inspection-tool"
-version = "6.5.0"
+version = "6.6.0"
 description = "SSH-based network inspection studio (Huawei/H3C/Ruijie/Cisco/Linux) with loop & hardware-health alerting"
 readme = "README.md"
 requires-python = ">=3.10"

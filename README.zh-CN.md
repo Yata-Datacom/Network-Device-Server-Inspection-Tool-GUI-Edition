@@ -24,12 +24,15 @@
 
 ---
 
-## 🆕 6.5.0 有什么新东西
+## 🆕 6.6.0 有什么新东西
 
+- **正式 Web 控制台** —— 单文件占位页换成完整的十个工作区控制台（指挥舱、单机巡检、批量巡检、配置备份、测试中心、流量测试、安全核查、主动探测、环路告警、连接档案），原生 ES Module，**零构建链、零 CDN/外部字体，离线可用**；后端只增加 `/static` 挂载，未新增、未改动任何契约端点。
+- **P1 全部落地** —— `traffic_send` / `traffic_recv`、`security_check`、`probe`、`ring_online` 都走既有 `POST /api/tasks` + SSE 进度/取消（不新增 HTTP 路由）；`netinspect-cli known-hosts` 提供 known_hosts 管理与 SSH 严格主机密钥校验（默认开启，`NETINSPECT_HOSTKEY_STRICT=0` 关闭）。
+- **Agent 接入交接书** —— `docs/HANDOFF_AGENT_INTEGRATION.md`：CLI 自描述 → MCP server → LLM 端点三阶段方案（仅设计，本轮未实现代码）。
 - **Linux 服务化形态 `netinspectd`** —— 守护进程 + `netinspect-cli` + Web 控制台 + REST/SSE API，适合无头 Linux 主机；Windows 侧仍是单个 exe，不加载服务包。
 - **全部 `/api/*` 强制 token 鉴权**（含 SSE 和 `/api/health`）—— `hmac.compare_digest` 比较；token 来源 `NETINSPECT_TOKEN` > `--token` > 自动生成（只打印一次，或用 `--token-file` 写 0600 文件）；非回环绑定且没给 token 会拒绝启动；token 不进日志、事件、错误信息与 URL（访问日志 `token=***`）。
 - **报告导出 API** —— `POST /api/reports/export`（单机/批量巡检支持 `html` / `csv` / `xlsx`，连通性只支持 `csv`）+ `GET /api/reports/{name}` 下载；直接复用引擎的报告生成逻辑，不另写一套。
-- **当前已可用的任务类型**：`connectivity`、`inspect_single`、`inspect_batch`、`backup`、`baseline`。流量测试、安全审计、主动探测、环路采样为后续 P1。
+- **当前已可用的任务类型**：`connectivity`、`inspect_single`、`inspect_batch`、`backup`、`baseline`、`traffic_send`、`traffic_recv`、`security_check`、`probe`、`ring_online`。
 - **Linux 桌面支持（6.4.0）** —— 网关探测、ICMP、ARP/MAC 查询、跨平台打开文件、CJK 字体回退，凭据保险箱从 base64 升级为 **Fernet 密钥文件**（`~/.config/network_inspection_studio/vault.key`，0600）；`profiles.json` 在非 Windows 自动收紧为 0600。
 - 6.2 以来还有：测试中心（连通性 + 配置基线）、凭据保险箱、一键巡检、报告中心、10 个工作区的 Studio 外壳、内置巡检方案库（6.3.0）。
 - 完整历史见 [CHANGELOG](CHANGELOG.md)。
