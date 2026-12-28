@@ -19,7 +19,7 @@
 > 给网维 / 现场工程师用的 SSH 巡检工作台：一台电脑 + 一份设备清单，就能把多厂商巡检、配置备份、流量测试、环路告警一次跑完 —— 桌面端支持 **Windows 和 Linux**，也可以放在 **Linux 服务器上以服务形态无头运行**。
 
 <p align="center">
-  <img src="assets/studio-v6-dashboard.png" width="920" alt="网络巡检工作台 6.5" />
+  <img src="assets/console-6.6-dashboard.jpg" width="960" alt="网络巡检工作台 6.6 · Web 控制台指挥舱" />
 </p>
 
 ---

@@ -19,7 +19,7 @@
 > An SSH inspection studio for network operations and on-site engineers: one PC and one device list are enough to run multi-vendor inspection, config backup, traffic tests and ring alerting in one pass — on **Windows or Linux** desktop, or headless on a **Linux server as a service**.
 
 <p align="center">
-  <img src="assets/studio-v6-dashboard.png" width="920" alt="Network Inspection Studio 6.5" />
+  <img src="assets/console-6.6-dashboard.jpg" width="960" alt="Network Inspection Console 6.6" />
 </p>
 
 ---
