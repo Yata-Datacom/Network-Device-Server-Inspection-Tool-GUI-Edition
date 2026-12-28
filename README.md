@@ -1,5 +1,7 @@
 <div align="center">
 
+![CI](https://github.com/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/actions/workflows/ci.yml/badge.svg)
+
 <img src="app_icon.ico" width="96" alt="Network Inspection Studio" />
 
 # Network Inspection Studio
