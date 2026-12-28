@@ -14,7 +14,7 @@ jobs:
     # 本工具是 Windows 图形程序（Tkinter），测试跑在 Windows 上
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -30,7 +30,7 @@ jobs:
     # 核心逻辑跨平台；在 Linux 上跑全量测试（Tkinter 界面用 xvfb 无头运行）
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -48,7 +48,7 @@ jobs:
     # 纯静态检查，不需要 Tkinter，放 Linux 上跑更便宜
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
