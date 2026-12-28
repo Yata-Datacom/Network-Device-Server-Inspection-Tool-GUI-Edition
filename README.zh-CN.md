@@ -256,7 +256,8 @@ network_A/
 ├── packaging/netinspectd.service
 ├── examples/linux_inspect_cli.py
 ├── assets/                      # 截图
-├── NetworkInspectionV6.spec     # PyInstaller spec（Studio）
+├── NetworkInspectionV6.spec     # PyInstaller spec（Studio，onefile）
+├── NetworkInspectionV6-onedir.spec  # PyInstaller spec（Studio，onedir，推荐发布形态）
 └── pyproject.toml
 ```
 
@@ -274,7 +275,9 @@ python -m pytest -q
 # 静态检查（E9/F/B 门禁）
 ruff check .
 
-# 打包 exe（Windows）
+# 打包（Windows，推荐：onedir -> dist/Network Inspection Studio 6.6/）
+python -m PyInstaller --clean --noconfirm NetworkInspectionV6-onedir.spec
+# onefile 单 exe（部分机器上 bootloader 创建 %TEMP%\_MEIxxxx 失败会起不来）
 python -m PyInstaller --clean --noconfirm NetworkInspectionV6.spec
 cd v5 && python -m PyInstaller --clean --noconfirm NetworkInspectionV5.spec   # 旧版 V5
 ```

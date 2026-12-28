@@ -256,7 +256,8 @@ network_A/
 ├── packaging/netinspectd.service
 ├── examples/linux_inspect_cli.py
 ├── assets/                      # screenshots
-├── NetworkInspectionV6.spec     # PyInstaller spec (Studio)
+├── NetworkInspectionV6.spec     # PyInstaller spec (Studio, onefile)
+├── NetworkInspectionV6-onedir.spec  # PyInstaller spec (Studio, onedir — 推荐发布形态)
 └── pyproject.toml
 ```
 
@@ -274,7 +275,9 @@ python -m pytest -q
 # static checks (E9/F/B gate)
 ruff check .
 
-# build the exe (Windows)
+# build the app folder (Windows, recommended: onedir -> dist/Network Inspection Studio 6.6/)
+python -m PyInstaller --clean --noconfirm NetworkInspectionV6-onedir.spec
+# onefile single exe (may fail to start on machines where the bootloader cannot create %TEMP%\_MEIxxxx)
 python -m PyInstaller --clean --noconfirm NetworkInspectionV6.spec
 cd v5 && python -m PyInstaller --clean --noconfirm NetworkInspectionV5.spec   # legacy V5
 ```

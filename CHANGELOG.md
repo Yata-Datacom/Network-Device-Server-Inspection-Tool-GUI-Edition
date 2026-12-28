@@ -7,6 +7,16 @@
 
 ## [6.6.0] - 2026-12-28
 
+### Fixed
+
+- **打包形态改为 onedir（发布资产换成 zip）**：onefile 的 PyInstaller bootloader 在
+  给 `%TEMP%\_MEIxxxx` 套自定义 DACL 时会失败（`[PYI-xxxx:ERROR] Could not create
+  temporary directory!`，退出码 -1），已确认与业务代码无关（最小 hello 也复现，
+  PyInstaller 6.22.2）。新增 `NetworkInspectionV6-onedir.spec`，产物为
+  `dist/Network Inspection Studio 6.6/`（exe + `_internal/`），已实测能正常打开 GUI；
+  README 打包说明改为 onedir 优先。
+
+
 ### Added
 
 - **Agent 接入交接书（`docs/HANDOFF_AGENT_INTEGRATION.md`）**：面向后续执行方
