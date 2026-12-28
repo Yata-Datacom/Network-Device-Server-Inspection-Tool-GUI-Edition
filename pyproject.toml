@@ -26,7 +26,7 @@ classifiers = [
 dependencies = [
   # 老设备（ME60 / 早期 S 系列等）只提供 ssh-rsa host key 与 sha1 kex：
   # paramiko 4/5 已彻底移除 ssh-rsa 实现（加回算法偏好也无效），必须锁在 3.x
-  "paramiko>=3.5,<4",
+  "paramiko>=3.5,<6",
   # 凭据保险箱：非 Windows 平台用 Fernet 密钥文件加密 profiles.json 里的口令
   # （Windows 走 DPAPI 不需要）；缺失时 netinspect_secrets 自动降级并明确提示
   "cryptography>=42; sys_platform != 'win32'",
