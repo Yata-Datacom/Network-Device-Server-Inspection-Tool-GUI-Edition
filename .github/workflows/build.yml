@@ -28,13 +28,13 @@ jobs:
         working-directory: v5
         run: python -m PyInstaller --clean --noconfirm NetworkInspectionV5.spec
       - name: Upload V6 artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: NetworkInspection-Studio-V6-exe
           path: dist/*.exe
           if-no-files-found: error
       - name: Upload V5 legacy artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: NetworkInspection-V5-legacy-exe
           path: v5/dist/*.exe
