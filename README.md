@@ -1,6 +1,6 @@
 <div align="center">
 
-![CI](https://github.com/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/actions/workflows/ci.yml/badge.svg)
+![CI](https://github.com/Yata-Datacom/Periksa/actions/workflows/ci.yml/badge.svg)
 
 <img src="app_icon.ico" width="96" alt="Network Inspection Studio" />
 
@@ -9,9 +9,9 @@
 **SSH-based automated inspection tool for network devices and servers** — multi-vendor inspection, anomaly flagging, config backup, baseline diff, traffic test, security audit, active probes and **ring/health alerting** — as a desktop app on **Windows and Linux**, or as a headless **Linux service** (`netinspectd` daemon + `netinspect-cli` + web console).<br/>
 <sub>[**English**](README.md) · [**简体中文**](README.zh-CN.md) · [**User guide**](docs/USER_GUIDE.md)</sub>
 
-<a href="https://github.com/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/ci?style=for-the-badge&label=CI&color=5E81AC&logo=githubactions&logoColor=white" alt="CI" /></a>
-<a href="https://github.com/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/build?style=for-the-badge&label=Build%20EXE&color=5E81AC&logo=githubactions&logoColor=white" alt="Build EXE" /></a>
-<a href="https://github.com/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/releases"><img src="https://img.shields.io/github/v/release/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition?style=for-the-badge&color=5E81AC&label=Download" alt="Download" /></a>
+<a href="https://github.com/Yata-Datacom/Periksa/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Yata-Datacom/Periksa/ci?style=for-the-badge&label=CI&color=5E81AC&logo=githubactions&logoColor=white" alt="CI" /></a>
+<a href="https://github.com/Yata-Datacom/Periksa/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Yata-Datacom/Periksa/build?style=for-the-badge&label=Build%20EXE&color=5E81AC&logo=githubactions&logoColor=white" alt="Build EXE" /></a>
+<a href="https://github.com/Yata-Datacom/Periksa/releases"><img src="https://img.shields.io/github/v/release/Yata-Datacom/Periksa?style=for-the-badge&color=5E81AC&label=Download" alt="Download" /></a>
 <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.10%2B-5E81AC?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+" /></a>
 <img src="https://img.shields.io/badge/platform-Windows%20%2F%20Linux-81A1C1?style=for-the-badge&logo=linux&logoColor=white" alt="Platform: Windows / Linux" />
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-8FBCBB?style=for-the-badge" alt="License: MIT" /></a>
@@ -45,7 +45,7 @@
 
 | Way | How |
 |---|---|
-| **Windows desktop exe** (recommended) | [Releases](https://github.com/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/releases) — single-file exe, no install, no Python needed |
+| **Windows desktop exe** (recommended) | [Releases](https://github.com/Yata-Datacom/Periksa/releases) — single-file exe, no install, no Python needed |
 | Desktop from source (Windows / Linux) | `pip install -e ".[excel,yaml]"` → `net-inspect` (or `python net_inspect_v6.py`) |
 | **Linux service mode** | `pip install -e ".[excel,yaml,service]"` → `netinspectd` / `netinspect-cli` (Debian/Ubuntu also `apt install python3-tk`; the engine imports tkinter, no X display needed for headless) |
 | Legacy V5 GUI | `python v5/net_inspect_gui_v5.py` |
