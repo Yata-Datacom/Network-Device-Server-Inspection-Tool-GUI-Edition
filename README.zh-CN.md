@@ -1,6 +1,6 @@
 <div align="center">
 
-![CI](https://github.com/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/actions/workflows/ci.yml/badge.svg)
+![CI](https://github.com/Yata-Datacom/Periksa/actions/workflows/ci.yml/badge.svg)
 
 <img src="app_icon.ico" width="96" alt="Network Inspection Studio" />
 
@@ -9,9 +9,9 @@
 **面向网络设备与服务器的 SSH 自动化巡检工具** —— 多厂商巡检、异常标红、配置备份、基线对比、流量测试、安全审计、主动探测与**环路/健康告警**；可作为 **Windows / Linux 桌面应用**使用，也可以作为**无头 Linux 服务**（`netinspectd` 守护进程 + `netinspect-cli` + Web 控制台）运行。<br/>
 <sub>[**English**](README.md) · [**简体中文**](README.zh-CN.md) · [**使用指南**](docs/USER_GUIDE.zh-CN.md)</sub>
 
-<a href="https://github.com/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/ci?style=for-the-badge&label=CI&color=5E81AC&logo=githubactions&logoColor=white" alt="CI" /></a>
-<a href="https://github.com/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/build?style=for-the-badge&label=Build%20EXE&color=5E81AC&logo=githubactions&logoColor=white" alt="Build EXE" /></a>
-<a href="https://github.com/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/releases"><img src="https://img.shields.io/github/v/release/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition?style=for-the-badge&color=5E81AC&label=Download" alt="Download" /></a>
+<a href="https://github.com/Yata-Datacom/Periksa/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Yata-Datacom/Periksa/ci?style=for-the-badge&label=CI&color=5E81AC&logo=githubactions&logoColor=white" alt="CI" /></a>
+<a href="https://github.com/Yata-Datacom/Periksa/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Yata-Datacom/Periksa/build?style=for-the-badge&label=Build%20EXE&color=5E81AC&logo=githubactions&logoColor=white" alt="Build EXE" /></a>
+<a href="https://github.com/Yata-Datacom/Periksa/releases"><img src="https://img.shields.io/github/v/release/Yata-Datacom/Periksa?style=for-the-badge&color=5E81AC&label=Download" alt="Download" /></a>
 <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.10%2B-5E81AC?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+" /></a>
 <img src="https://img.shields.io/badge/platform-Windows%20%2F%20Linux-81A1C1?style=for-the-badge&logo=linux&logoColor=white" alt="Platform: Windows / Linux" />
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-8FBCBB?style=for-the-badge" alt="License: MIT" /></a>
@@ -45,7 +45,7 @@
 
 | 方式 | 怎么装 |
 |---|---|
-| **Windows 桌面 exe**（推荐） | [Releases](https://github.com/Yata-Datacom/Network-Device-Server-Inspection-Tool-GUI-Edition/releases) — 单文件 exe，免安装、无需 Python |
+| **Windows 桌面 exe**（推荐） | [Releases](https://github.com/Yata-Datacom/Periksa/releases) — 单文件 exe，免安装、无需 Python |
 | 源码运行桌面端（Windows / Linux） | `pip install -e ".[excel,yaml]"` → `net-inspect`（或 `python net_inspect_v6.py`） |
 | **Linux 服务化形态** | `pip install -e ".[excel,yaml,service]"` → `netinspectd` / `netinspect-cli`（Debian/Ubuntu 还需 `apt install python3-tk`；引擎会 import tkinter，无头运行不需要 X 显示） |
 | 旧版 V5 GUI | `python v5/net_inspect_gui_v5.py` |
