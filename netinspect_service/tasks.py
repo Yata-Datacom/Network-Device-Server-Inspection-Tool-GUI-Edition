@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import os
 import re
 import socket
@@ -1335,6 +1336,33 @@ def _write_json(path: str, obj) -> None:
         json.dump(obj, fh, indent=2, ensure_ascii=False)
 
 
+# 进共享文件的元数据字段白名单——password/user 等凭据字段绝不进快照
+_UNIFIED_PROFILE_FIELDS = ("name", "host", "port", "devtype")
+
+
+def _sync_unified_inventory(profiles: list) -> None:
+    """把本地连接档案快照同步进共享清单文件（opt-in，零硬依赖）。
+
+    仅当环境变量 ``UNIFIED_INVENTORY_DIR`` 已设置且 ``inventory_store`` 库
+    可导入时才生效，缺一即零行为变化 no-op；快照按
+    ``_UNIFIED_PROFILE_FIELDS`` 白名单只带元数据（凭据不进）；双写的任何
+    异常只记 warning，绝不阻塞本地保存主流程。
+    """
+    try:
+        if not os.environ.get("UNIFIED_INVENTORY_DIR"):
+            return
+        try:
+            from inventory_store import sync_local_tool
+        except ImportError:
+            return  # 库未安装：保持零安装气质，静默跳过
+        snapshot = {"profiles": [
+            {k: p.get(k, "") for k in _UNIFIED_PROFILE_FIELDS} for p in profiles]}
+        sync_local_tool("perch", snapshot)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "unified inventory sync failed (ignored)", exc_info=True)
+
+
 def op_profiles_list(engine) -> List[dict]:
     import netinspect_secrets as vault
     items = _read_json(engine.profiles_file, [])
@@ -1364,6 +1392,7 @@ def op_profile_save(engine, profile: dict) -> dict:
     else:
         items.append(entry)
     _write_json(engine.profiles_file, items)
+    _sync_unified_inventory(items)
     return {"saved": entry["name"], "kind": vault.protection_kind(token)}
 
 
@@ -1371,6 +1400,7 @@ def op_profile_delete(engine, name: str) -> dict:
     items = _read_json(engine.profiles_file, [])
     left = [p for p in items if p.get("name") != name]
     _write_json(engine.profiles_file, left)
+    _sync_unified_inventory(left)
     return {"deleted": name, "removed": len(items) - len(left)}
 
 

@@ -29,6 +29,7 @@ import os
 import sys
 import re
 import json
+import logging
 import csv
 import time
 import subprocess
@@ -77,6 +78,33 @@ if getattr(sys, "frozen", False):
 else:
     SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROFILES_FILE = os.path.join(SCRIPT_DIR, "profiles.json")   # 连接信息文件 / saved connections
+
+
+# 进共享文件的元数据字段白名单——password/user 等凭据字段绝不进快照
+_UNIFIED_PROFILE_FIELDS = ("name", "host", "port", "devtype")
+
+
+def _sync_unified_inventory(profiles: list) -> None:
+    """把本地连接档案快照同步进共享清单文件（opt-in，零硬依赖）。
+
+    仅当环境变量 ``UNIFIED_INVENTORY_DIR`` 已设置且 ``inventory_store`` 库
+    可导入时才生效，缺一即零行为变化 no-op；快照按
+    ``_UNIFIED_PROFILE_FIELDS`` 白名单只带元数据（凭据不进）；双写的任何
+    异常只记 warning，绝不阻塞本地保存主流程。
+    """
+    try:
+        if not os.environ.get("UNIFIED_INVENTORY_DIR"):
+            return
+        try:
+            from inventory_store import sync_local_tool
+        except ImportError:
+            return  # 库未安装：保持零安装气质，静默跳过
+        snapshot = {"profiles": [
+            {k: p.get(k, "") for k in _UNIFIED_PROFILE_FIELDS} for p in profiles]}
+        sync_local_tool("perch", snapshot)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "unified inventory sync failed (ignored)", exc_info=True)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -4249,6 +4277,7 @@ class NetworkInspectGUI:
             self._log(f"🔐 profiles.json 密码已迁移为混淆存储（{migrated} 条）")
         with open(PROFILES_FILE, "w", encoding="utf-8") as f:
             json.dump({"profiles": self.profiles}, f, indent=2, ensure_ascii=False)
+        _sync_unified_inventory(self.profiles)
 
     # ═══════════════════════════════════════════════════════════
     # Presets 持久化 / Presets Persistence (presets.json)

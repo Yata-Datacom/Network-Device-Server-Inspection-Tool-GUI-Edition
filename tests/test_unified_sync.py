@@ -92,3 +92,98 @@ def test_hook_call_shape_without_credentials(monkeypatch, profiles_file, fake_st
     blob = json.dumps(snapshot, ensure_ascii=False)
     assert "s3cr3t" not in blob
     assert "adminuser" not in blob
+
+# ── v5 GUI（net_inspect_gui._save_profiles）与 service（tasks.py）同款钩子 ──
+
+import net_inspect_gui as v5gui  # noqa: E402
+from netinspect_service import tasks  # noqa: E402
+
+
+def _save_v5(profiles: list, path) -> None:
+    # _save_profiles 只依赖 self.profiles / self._log / 模块级 PROFILES_FILE，
+    # 用 object.__new__ 跳过 Tk 构造，直接非绑定调用
+    stub = object.__new__(v5gui.NetworkInspectGUI)
+    stub.profiles = profiles
+    stub._log = lambda msg: None  # type: ignore[method-assign]
+    monkey_path = str(path)
+    orig = v5gui.PROFILES_FILE
+    v5gui.PROFILES_FILE = monkey_path
+    try:
+        v5gui.NetworkInspectGUI._save_profiles(stub)  # type: ignore[attr-defined]
+    finally:
+        v5gui.PROFILES_FILE = orig
+
+
+class _Engine:
+    def __init__(self, path):
+        self.profiles_file = str(path)
+
+
+def test_v5_save_without_env_is_noop(monkeypatch, tmp_path):
+    monkeypatch.delenv("UNIFIED_INVENTORY_DIR", raising=False)
+    path = tmp_path / "profiles.json"
+    _save_v5([dict(_SAMPLE[0])], path)  # 不得抛异常
+    assert path.is_file()
+    assert not (tmp_path / "unified_inventory.json").exists()
+
+
+def test_v5_save_with_env_but_library_missing_is_noop(monkeypatch, tmp_path):
+    monkeypatch.setenv("UNIFIED_INVENTORY_DIR", str(tmp_path / "shared"))
+    monkeypatch.setitem(sys.modules, "inventory_store", None)
+    _save_v5([dict(_SAMPLE[0])], tmp_path / "profiles.json")  # 不得抛异常
+    assert (tmp_path / "profiles.json").is_file()
+
+
+def test_v5_save_hook_shape_without_credentials(monkeypatch, tmp_path, fake_store):
+    monkeypatch.setenv("UNIFIED_INVENTORY_DIR", str(tmp_path / "shared"))
+    _save_v5([dict(_SAMPLE[0])], tmp_path / "profiles.json")
+
+    assert len(fake_store.calls) == 1
+    tool, snapshot = fake_store.calls[0]
+    assert tool == "perch"
+    prof = snapshot["profiles"][0]
+    assert prof == {"name": "fw-01", "host": "10.2.0.1", "port": 22, "devtype": "huawei"}
+    blob = json.dumps(snapshot, ensure_ascii=False)
+    assert "s3cr3t" not in blob
+    assert "adminuser" not in blob
+
+
+def test_task_save_without_env_is_noop(monkeypatch, tmp_path):
+    monkeypatch.delenv("UNIFIED_INVENTORY_DIR", raising=False)
+    path = tmp_path / "profiles.json"
+    tasks.op_profile_save(_Engine(path), dict(_SAMPLE[0]))  # 不得抛异常
+    assert path.is_file()
+
+
+def test_task_save_with_env_but_library_missing_is_noop(monkeypatch, tmp_path):
+    monkeypatch.setenv("UNIFIED_INVENTORY_DIR", str(tmp_path / "shared"))
+    monkeypatch.setitem(sys.modules, "inventory_store", None)
+    tasks.op_profile_save(_Engine(tmp_path / "profiles.json"), dict(_SAMPLE[0]))
+    tasks.op_profile_delete(_Engine(tmp_path / "profiles.json"), "fw-01")
+
+
+def test_task_save_hook_shape_without_credentials(monkeypatch, tmp_path, fake_store):
+    monkeypatch.setenv("UNIFIED_INVENTORY_DIR", str(tmp_path / "shared"))
+    path = tmp_path / "profiles.json"
+    tasks.op_profile_save(_Engine(path), dict(_SAMPLE[0]))
+
+    assert len(fake_store.calls) == 1
+    tool, snapshot = fake_store.calls[0]
+    assert tool == "perch"
+    prof = snapshot["profiles"][0]
+    assert prof == {"name": "fw-01", "host": "10.2.0.1", "port": 22, "devtype": "huawei"}
+    blob = json.dumps(snapshot, ensure_ascii=False)
+    assert "s3cr3t" not in blob
+    assert "adminuser" not in blob
+
+
+def test_task_delete_hook_shape(monkeypatch, tmp_path, fake_store):
+    monkeypatch.setenv("UNIFIED_INVENTORY_DIR", str(tmp_path / "shared"))
+    path = tmp_path / "profiles.json"
+    tasks.op_profile_save(_Engine(path), dict(_SAMPLE[0]))
+    fake_store.calls.clear()
+    tasks.op_profile_delete(_Engine(path), "fw-01")
+
+    assert len(fake_store.calls) == 1
+    _tool, snapshot = fake_store.calls[0]
+    assert snapshot == {"profiles": []}
